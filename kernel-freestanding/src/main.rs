@@ -315,6 +315,7 @@ struct SpawnedProc {
     preemption_test: bool,
     user_fault_test: bool,
     fault_survivor_test: bool,
+    init_process: bool,
     wait_pid: u64,
     wait_status_ptr: u64,
     waited: bool,
@@ -339,6 +340,7 @@ impl SpawnedProc {
             preemption_test: false,
             user_fault_test: false,
             fault_survivor_test: false,
+            init_process: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,
@@ -868,6 +870,61 @@ global_asm!(
     "5: jmp 5b",
     ".global user_fault_test_end",
     "user_fault_test_end:",
+    ".global init_launcher_start",
+    "init_launcher_start:",
+    "lea rdi, [rip + init_launcher_program_path]",
+    "mov esi, 10",
+    "xor edx, edx",
+    "xor ecx, ecx",
+    "mov eax, 17",
+    "syscall",
+    "test rdx, rdx",
+    "jnz 7f",
+    "test rax, rax",
+    "jz 7f",
+    "mov r12, rax",
+    "mov rdi, r12",
+    "mov rsi, 0x0000400001003ff8",
+    "xor edx, edx",
+    "mov eax, 18",
+    "syscall",
+    "test rdx, rdx",
+    "jnz 7f",
+    "cmp rax, r12",
+    "jne 7f",
+    "cmp qword ptr [rsi], 0",
+    "jne 7f",
+    "xor edi, edi",
+    "xor eax, eax",
+    "syscall",
+    "7: mov edi, 1",
+    "xor eax, eax",
+    "syscall",
+    "8: jmp 8b",
+    "init_launcher_program_path: .ascii \"/bin/hello\"",
+    "init_launcher_program_path_end:",
+    ".global init_launcher_end",
+    "init_launcher_end:",
+    ".global launcher_demo_start",
+    "launcher_demo_start:",
+    "lea rdi, [rip + launcher_demo_message]",
+    "mov esi, 28",
+    "mov eax, 191",
+    "syscall",
+    "test rdx, rdx",
+    "jnz 9f",
+    "xor edi, edi",
+    "xor eax, eax",
+    "syscall",
+    "9: mov edi, 1",
+    "xor eax, eax",
+    "syscall",
+    "10: jmp 10b",
+    "launcher_demo_message: .ascii \"Hello from AlphaOS userspace\"",
+    "launcher_demo_message_end:",
+    ".byte 10",
+    ".global launcher_demo_end",
+    "launcher_demo_end:",
     ".global fault_survivor_test_start",
     "fault_survivor_test_start:",
     "xor rdi, rdi",
@@ -893,6 +950,10 @@ unsafe extern "C" {
     static preemption_test_end: u8;
     static user_fault_test_start: u8;
     static user_fault_test_end: u8;
+    static init_launcher_start: u8;
+    static init_launcher_end: u8;
+    static launcher_demo_start: u8;
+    static launcher_demo_end: u8;
     static fault_survivor_test_start: u8;
     static fault_survivor_test_end: u8;
 }
@@ -1066,6 +1127,7 @@ extern "C" fn kernel_run_loop() {
             let mut preemption_test_finished = false;
             let mut user_fault_test_finished = false;
             let mut fault_survivor_test_finished = false;
+            let mut init_process_finished = false;
             unsafe {
                 let proc = &mut *core::ptr::addr_of_mut!(SPAWNED[slot]);
                 if proc.used && proc.pid == process.pid {
@@ -1131,6 +1193,10 @@ extern "C" fn kernel_run_loop() {
                     if proc.fault_survivor_test && proc.exited {
                         proc.fault_survivor_test = false;
                         fault_survivor_test_finished = true;
+                    }
+                    if proc.init_process && proc.exited {
+                        proc.init_process = false;
+                        init_process_finished = true;
                     }
                 }
             }
@@ -1222,7 +1288,23 @@ extern "C" fn kernel_run_loop() {
                     let passed = USER_FAULT_TEST_FAILURES.load(Ordering::Acquire) == 0
                         && USER_FAULT_TEST_HANDLED.load(Ordering::Acquire) == 1;
                     draw_user_fault_test_status(passed);
+                    if !queue_init_process() {
+                        draw_init_launcher_status(false);
+                    }
                 }
+            }
+            if init_process_finished {
+                lock_kernel();
+                unsafe {
+                    let proc = &mut *core::ptr::addr_of_mut!(SPAWNED[slot]);
+                    if proc.used && proc.pid == process.pid {
+                        *proc = SpawnedProc::empty();
+                        PROC_NAMES[slot] = [0; MAX_PROC_NAME];
+                        PROC_NAME_LENS[slot] = 0;
+                    }
+                }
+                unlock_kernel();
+                draw_init_launcher_status(exit_code == 0);
             }
         } else {
             interrupts::wait_for_interrupt();
@@ -1328,6 +1410,34 @@ fn draw_user_fault_test_status(passed: bool) {
         console.pixel_format,
         Console::LEFT,
         104,
+        text,
+        red,
+        green,
+        0x40,
+    );
+}
+
+fn draw_init_launcher_status(passed: bool) {
+    let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
+    if console.is_null() {
+        return;
+    }
+    let console = unsafe { &*console };
+    let (text, red, green) = if passed {
+        ("M6 init launcher: PASS", 0x40, 0xFF)
+    } else {
+        ("M6 init launcher: FAIL", 0xFF, 0x40)
+    };
+    debug_write(text);
+    debug_write("\n");
+    draw_text(
+        console.address,
+        console.width,
+        console.height,
+        console.pitch,
+        console.pixel_format,
+        Console::LEFT,
+        120,
         text,
         red,
         green,
@@ -2410,6 +2520,7 @@ fn queue_boot_self_test(kind: BootSelfTest) -> bool {
                     && index == 0,
                 fault_survivor_test: matches!(kind, BootSelfTest::UserFaultIsolation)
                     && index == 1,
+                init_process: false,
                 wait_pid: 0,
                 wait_status_ptr: 0,
                 waited: false,
@@ -2438,6 +2549,56 @@ fn queue_boot_self_test(kind: BootSelfTest) -> bool {
             USER_FAULT_TEST_EXITS.store(0, Ordering::Relaxed);
             USER_FAULT_TEST_FAILURES.store(0, Ordering::Relaxed);
         }
+    }
+    unlock_kernel();
+    true
+}
+
+fn queue_init_process() -> bool {
+    let (entry, address_space_root) = match load_user_elf(b"/sbin/init") {
+        Ok(program) => program,
+        Err(_) => return false,
+    };
+
+    lock_kernel();
+    let slot = (0..MAX_SPAWNED).find(|&index| unsafe { !SPAWNED[index].used });
+    let Some(slot) = slot else {
+        unlock_kernel();
+        if !unsafe { free_user_address_space(address_space_root) } {
+            halt();
+        }
+        return false;
+    };
+
+    let pid = NEXT_SPAWN_PID.fetch_add(1, Ordering::Relaxed);
+    unsafe {
+        SPAWNED[slot] = SpawnedProc {
+            used: true,
+            pid,
+            parent_pid: 0,
+            exited: false,
+            exit_code: 0,
+            ready: true,
+            blocked: false,
+            entry,
+            address_space_root,
+            heap_next: USER_STACK_TOP,
+            context: UserContext::empty(),
+            context_valid: false,
+            scheduler_test: false,
+            preemption_test: false,
+            user_fault_test: false,
+            fault_survivor_test: false,
+            init_process: true,
+            wait_pid: 0,
+            wait_status_ptr: 0,
+            waited: false,
+        };
+        let name = b"/sbin/init";
+        PROC_NAMES[slot][..name.len()].copy_from_slice(name);
+        PROC_NAME_LENS[slot] = name.len();
+        core::ptr::addr_of_mut!(SCHEDULER_CURSOR)
+            .write_volatile((slot + MAX_SPAWNED - 1) % MAX_SPAWNED);
     }
     unlock_kernel();
     true
@@ -3217,6 +3378,7 @@ fn syscall_exec(path_ptr: u64, path_len: u64, _argv_ptr: u64, _flags: u64) -> sy
             preemption_test: false,
             user_fault_test: false,
             fault_survivor_test: false,
+            init_process: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,
@@ -6519,12 +6681,14 @@ fn init_fs() {
             return;
         }
         let mut i = 0usize;
-        let entries: [(&[u8], bool, &[u8]); 5] = [
+        let entries: [(&[u8], bool, &[u8]); 7] = [
             (b"/", true, b""),
             (b"/dev", true, b""),
             (b"/dev/null", false, b""),
             (b"/dev/console", false, b""),
             (b"/proc/info", false, b"AlphaOS freestanding kernel\n"),
+            (b"/bin", true, b""),
+            (b"/sbin", true, b""),
         ];
         while i < entries.len() {
             let (name, is_dir, data) = entries[i];
@@ -6538,6 +6702,40 @@ fn init_fs() {
             f.size = dlen;
             i += 1;
         }
+
+        let Some(init_index) = fs_create(b"/sbin/init", false) else {
+            return;
+        };
+        let init_code = core::slice::from_raw_parts(
+            core::ptr::addr_of!(init_launcher_start),
+            core::ptr::addr_of!(init_launcher_end) as usize
+                - core::ptr::addr_of!(init_launcher_start) as usize,
+        );
+        let Some(init_size) = elf::build_embedded_executable(
+            &mut FS_FILES[init_index].data,
+            init_code,
+            USER_CODE_BASE,
+        ) else {
+            return;
+        };
+        FS_FILES[init_index].size = init_size;
+
+        let Some(demo_index) = fs_create(b"/bin/hello", false) else {
+            return;
+        };
+        let demo_code = core::slice::from_raw_parts(
+            core::ptr::addr_of!(launcher_demo_start),
+            core::ptr::addr_of!(launcher_demo_end) as usize
+                - core::ptr::addr_of!(launcher_demo_start) as usize,
+        );
+        let Some(demo_size) = elf::build_embedded_executable(
+            &mut FS_FILES[demo_index].data,
+            demo_code,
+            USER_CODE_BASE,
+        ) else {
+            return;
+        };
+        FS_FILES[demo_index].size = demo_size;
         FS_INIT = true;
     }
 }
@@ -7083,6 +7281,7 @@ fn sys_spawn(path_ptr: u64, path_len: u64, _argv_ptr: u64, _flags: u64) -> sysca
             preemption_test: false,
             user_fault_test: false,
             fault_survivor_test: false,
+            init_process: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,

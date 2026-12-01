@@ -11,7 +11,8 @@ without losing the existing QEMU-testable shell.
   keyboard shell, and basic shell commands.
 - **Freestanding kernel path**: Limine-bootable prototype with syscall ABI,
   ring-3/syscall entry, RAMFS, input/framebuffer console, ELF64 loader, and
-  M1 app-execution foundations (spawn/exec/wait/exit-to-kernel resume path).
+  M1 app-execution foundations (spawn/exec/wait/exit-to-kernel resume path),
+  plus the M6 boot init and userspace launcher.
 - **Not yet a full app-capable OS**: running Paint/Calculator-style or
   third-party apps smoothly still requires major layers: kernel threads,
   per-process FPU/SIMD state, SMP scheduling, userspace libc/SDK/toolchain,
@@ -22,8 +23,8 @@ without losing the existing QEMU-testable shell.
 - **Runtime status**: M0 is boot-verified in QEMU: Limine loads the static
   freestanding ELF and the kernel reaches its framebuffer console. QEMU
   self-tests verify M3 private mappings/cooperative switching, M4 preemptive
-  ring-3 switching, and M5 user-fault isolation; init, interactive userspace,
-  and a stable OS are still outstanding.
+  ring-3 switching, M5 user-fault isolation, and M6 init launching a userspace
+  ELF; an interactive shell and a stable OS are still outstanding.
 
 ## Freestanding syscall ABI
 
@@ -67,9 +68,9 @@ The freestanding kernel prototype now includes initial M1 execution-path work:
 - **Kernel resume/run loop**: runs user processes on a dedicated kernel resume
   stack; `sys_exit` resumes the kernel loop instead of halting.
 - **Process syscall groundwork**: process table, ELF loading, and
-  spawn/exec/wait handlers exist, but there is no init process or userspace
-  launcher. The address-space, cooperative scheduler, and timer-preemption
-  milestones are described under M3 and M4 below.
+  spawn/exec/wait handlers exist, along with a minimal init and launcher
+  described under M6. The address-space, cooperative scheduler, and
+  timer-preemption milestones are described under M3 and M4 below.
 
 No tiny userspace demo apps are included by default.
 
@@ -101,7 +102,7 @@ a register across two yields, and exit. QEMU reports
 The scheduler is cooperative: a process must yield, exit, or block before
 another process runs in the M3 implementation. Timer preemption is added in
 M4 below. User-fault isolation is added in M5 below; an init process and a
-userspace launcher remain unfinished.
+userspace launcher are added in M6 below.
 
 ## M4 timer-driven process preemption (complete)
 
@@ -134,8 +135,21 @@ The QEMU boot self-test triggers a page fault in one user process, verifies its
 fault exit status, and then verifies a sibling process can exit successfully.
 It reports `M5 user fault isolation: PASS` only when both outcomes are
 successful and exactly one user fault was handled. Kernel threads, FPU/SIMD
-state management, SMP scheduling, an init process, and a userspace launcher
+state management, SMP scheduling, and an interactive userspace launcher
 remain unfinished.
+
+## M6 init process and userspace launcher (complete)
+
+RAMFS now provides a minimal `/sbin/init` ELF and a `/bin/hello` ELF. The
+kernel starts init as a ring-3 process after the M3–M5 boot self-tests. Init
+uses the process `spawn` syscall to launch `/bin/hello`, waits for the child,
+checks its exit status, and exits. The child exercises the console-write
+syscall and exits successfully. QEMU reports `M6 init launcher: PASS` only
+after init and the launched child complete successfully.
+
+This is a minimal boot-time launcher, not an interactive shell or a general
+userspace distribution. Loading external programs, libc/SDK support, and a
+persistent filesystem remain future work.
 
 Run the focused ELF validation tests from the repository root:
 

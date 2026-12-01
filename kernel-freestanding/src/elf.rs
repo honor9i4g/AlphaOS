@@ -28,6 +28,71 @@ const MAX_PROGRAM_HEADERS: usize = 128;
 const PT_LOAD: u32 = 1;
 const PF_WRITE: u32 = 2;
 const PF_EXECUTE: u32 = 1;
+const PF_READ: u32 = 4;
+const EMBEDDED_CODE_OFFSET: usize = ELF_HEADER_SIZE + PROGRAM_HEADER_SIZE;
+
+pub fn build_embedded_executable(
+    image: &mut [u8],
+    code: &[u8],
+    virtual_address: u64,
+) -> Option<usize> {
+    let image_size = EMBEDDED_CODE_OFFSET.checked_add(code.len())?;
+    let image_size_u64 = u64::try_from(image_size).ok()?;
+    if code.is_empty()
+        || image_size > image.len()
+        || virtual_address & 0xFFF != 0
+        || virtual_address.checked_add(image_size_u64).is_none()
+    {
+        return None;
+    }
+
+    image[..image_size].fill(0);
+    image[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    write_u16(image, 16, 2)?;
+    write_u16(image, 18, 62)?;
+    write_u32(image, 20, 1)?;
+    write_u64(
+        image,
+        24,
+        virtual_address.checked_add(EMBEDDED_CODE_OFFSET as u64)?,
+    )?;
+    write_u64(image, 32, ELF_HEADER_SIZE as u64)?;
+    write_u16(image, 52, ELF_HEADER_SIZE as u16)?;
+    write_u16(image, 54, PROGRAM_HEADER_SIZE as u16)?;
+    write_u16(image, 56, 1)?;
+
+    write_u32(image, ELF_HEADER_SIZE, PT_LOAD)?;
+    write_u32(image, ELF_HEADER_SIZE + 4, PF_EXECUTE | PF_READ)?;
+    write_u64(image, ELF_HEADER_SIZE + 8, 0)?;
+    write_u64(image, ELF_HEADER_SIZE + 16, virtual_address)?;
+    write_u64(image, ELF_HEADER_SIZE + 24, virtual_address)?;
+    write_u64(image, ELF_HEADER_SIZE + 32, image_size_u64)?;
+    write_u64(image, ELF_HEADER_SIZE + 40, image_size_u64)?;
+    write_u64(image, ELF_HEADER_SIZE + 48, 0x1000)?;
+    image[EMBEDDED_CODE_OFFSET..image_size].copy_from_slice(code);
+    Some(image_size)
+}
+
+fn write_u16(image: &mut [u8], offset: usize, value: u16) -> Option<()> {
+    image
+        .get_mut(offset..offset.checked_add(2)?)?
+        .copy_from_slice(&value.to_le_bytes());
+    Some(())
+}
+
+fn write_u32(image: &mut [u8], offset: usize, value: u32) -> Option<()> {
+    image
+        .get_mut(offset..offset.checked_add(4)?)?
+        .copy_from_slice(&value.to_le_bytes());
+    Some(())
+}
+
+fn write_u64(image: &mut [u8], offset: usize, value: u64) -> Option<()> {
+    image
+        .get_mut(offset..offset.checked_add(8)?)?
+        .copy_from_slice(&value.to_le_bytes());
+    Some(())
+}
 
 pub const fn user_page_flags(segment_flags: u32, nx_supported: bool) -> u64 {
     let mut flags = 0x5

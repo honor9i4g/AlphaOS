@@ -39,6 +39,37 @@ fn accepts_a_bounded_executable_load_segment() {
 }
 
 #[test]
+fn builds_a_loadable_embedded_executable() {
+    let code = [0x90, 0xC3];
+    let mut image = [0u8; 256];
+    let image_size = elf::build_embedded_executable(&mut image, &code, USER_START).unwrap();
+    let image = &image[..image_size];
+
+    let plan = elf::validate_image(image, USER_START, USER_END).unwrap();
+    let segment = elf::program_header(image, plan, 0).unwrap();
+    assert_eq!(plan.entry, USER_START + 120);
+    assert_eq!(segment.virtual_address, USER_START);
+    assert_eq!(segment.flags, 5);
+    assert_eq!(
+        &image[segment.offset as usize + 120..segment.offset as usize + 122],
+        &code
+    );
+}
+
+#[test]
+fn rejects_empty_or_oversized_embedded_executables() {
+    let mut image = [0u8; 121];
+    assert_eq!(
+        elf::build_embedded_executable(&mut image, &[], USER_START),
+        None
+    );
+    assert_eq!(
+        elf::build_embedded_executable(&mut image, &[0xC3, 0xC3], USER_START),
+        None
+    );
+}
+
+#[test]
 fn derives_user_page_permissions_from_segment_flags() {
     let executable = elf::user_page_flags(5, true);
     assert_eq!(executable & 0x7, 0x5);
