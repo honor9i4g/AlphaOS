@@ -205,21 +205,23 @@ allocation bookkeeping. QEMU reports `M9 virtual memory: PASS` only when these
 checks succeed. This does not yet provide demand paging, guard pages, or
 per-mapping protection controls.
 
-## M10 ATA storage and persistent RAMFS snapshots (verified)
+## M10 AlphaFS custom storage (in progress)
 
-The freestanding kernel probes the primary IDE slave with ATA PIO. RAMFS can be
-saved to a custom two-slot snapshot format when userspace calls `FileFlush`;
-the next boot selects the newest valid snapshot using its generation and
-checksum. Writes target the inactive slot and write its header last, preserving
-the previous snapshot if a write is interrupted. File handles also enforce
-their requested read/write access modes.
+The freestanding kernel probes the primary IDE slave with ATA PIO. Its native
+AlphaFS format is not NTFS and is not compatible with Windows filesystems.
+Userspace persists RAMFS by calling `FileFlush`; AlphaFS writes a compact,
+checksummed snapshot to the inactive slot, invalidates the slot before reuse,
+and publishes the new generation header last. On boot it validates both slots
+and mounts the newest valid generation. Version-1 snapshots are read and
+migrated to the current format when next flushed. Unknown or invalid on-disk
+data is rejected rather than automatically formatted.
 
-This is a prototype, not a general disk filesystem: it uses the first 72
-sectors of the primary IDE slave, does not parse partitions or FAT, and stores
-at most 16 entries with 1 KiB of data per file. Use only a dedicated blank
-test disk; attaching a disk with valuable data can overwrite its partition
-metadata and contents. The QEMU self-test writes `/m10-persist`, then verifies
-the marker and read/write permissions after a second boot.
+The current RAMFS limits are 64 entries, 8 KiB per file, and 64 bytes per
+stored path. AlphaFS occupies the raw primary-slave disk starting at LBA 0;
+it does not parse partitions or expose the disk to Windows. Use only a
+dedicated blank test disk because formatting/writing AlphaFS can overwrite
+existing partition metadata and file contents. The QEMU test exercises an
+8 KiB persistent file and more than 16 entries across a reboot.
 
 Run the focused ELF validation tests from the repository root:
 
