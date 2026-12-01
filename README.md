@@ -13,7 +13,8 @@ without losing the existing QEMU-testable shell.
   ring-3/syscall entry, RAMFS, input/framebuffer console, ELF64 loader, and
   M1 app-execution foundations (spawn/exec/wait/exit-to-kernel resume path),
   the M6 boot init and userspace launcher, and M7 cooperative kernel-thread
-  foundations plus M8 message-channel and semaphore primitives.
+  foundations plus M8 message-channel and semaphore primitives and M9 heap
+  allocation tracking and virtual-memory map/unmap operations.
 - **Not yet a full app-capable OS**: running Paint/Calculator-style or
   third-party apps smoothly still requires major layers: preemptive and
   user-managed threads, per-process FPU/SIMD state, SMP scheduling, userspace
@@ -26,8 +27,8 @@ without losing the existing QEMU-testable shell.
   self-tests verify M3 private mappings/cooperative switching, M4 preemptive
   ring-3 switching, M5 user-fault isolation, M6 init launching a userspace ELF,
   M7 process lifecycle and cooperative kernel-thread switching, and M8 IPC
-  channel/semaphore behavior; an interactive shell and a stable OS are still
-  outstanding.
+  channel/semaphore behavior, and M9 heap/page lifecycle checks; an interactive
+  shell and a stable OS are still outstanding.
 
 ## Freestanding syscall ABI
 
@@ -185,6 +186,22 @@ peer-close errors, and semaphore state transitions. It reports
 `M8 IPC and sync: PASS` only after all checks succeed. This is a minimal
 single-machine IPC foundation: blocking waits, cross-process handle transfer,
 and a complete synchronization/thread API are not implemented.
+
+## M9 virtual-memory lifecycle (verified)
+
+Heap allocations are tracked by owning process. `HeapFree` validates the
+allocation and optional size, releases its mapped pages, and rejects invalid or
+duplicate frees. Remaining heap mappings and bookkeeping are reclaimed when a
+process exits. User mappings can be unmapped and released; `VirtualProtect`
+returns `ENOTSUP` until page-level protection changes are implemented.
+
+The QEMU-launched `/bin/memory-test` checks zero-filled heap pages, allocation
+reuse, invalid/double frees, map/unmap behavior, unsupported protection changes,
+and allocation limits. It also runs 33 consecutive processes that each leave
+one heap allocation behind, checking that process exit reclaims memory and
+allocation bookkeeping. QEMU reports `M9 virtual memory: PASS` only when these
+checks succeed. This does not yet provide demand paging, guard pages, or
+per-mapping protection controls.
 
 Run the focused ELF validation tests from the repository root:
 

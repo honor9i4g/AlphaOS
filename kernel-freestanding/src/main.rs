@@ -103,6 +103,7 @@ const MAX_SPAWNED: usize = 8;
 const MAX_KERNEL_THREADS: usize = 4;
 const KERNEL_THREAD_STACK_SIZE: usize = 16 * 1024;
 const MAX_HEAP_BLOCKS: usize = 32;
+const MEMORY_TEST_RUN_COUNT: u64 = MAX_HEAP_BLOCKS as u64 + 1;
 
 #[derive(Clone, Copy)]
 struct PipeSlot {
@@ -222,6 +223,8 @@ impl OpenFile {
 #[derive(Clone, Copy)]
 struct HeapBlock {
     used: bool,
+    busy: bool,
+    owner_pid: u64,
     addr: u64,
     size: u64,
 }
@@ -230,6 +233,8 @@ impl HeapBlock {
     const fn empty() -> Self {
         Self {
             used: false,
+            busy: false,
+            owner_pid: 0,
             addr: 0,
             size: 0,
         }
@@ -321,6 +326,7 @@ struct SpawnedProc {
     fault_survivor_test: bool,
     init_process: bool,
     ipc_test_process: bool,
+    memory_test_process: bool,
     wait_pid: u64,
     wait_status_ptr: u64,
     waited: bool,
@@ -347,6 +353,7 @@ impl SpawnedProc {
             fault_survivor_test: false,
             init_process: false,
             ipc_test_process: false,
+            memory_test_process: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,
@@ -405,6 +412,8 @@ static USER_FAULT_TEST_EXITS: AtomicU64 = AtomicU64::new(0);
 static USER_FAULT_TEST_FAILURES: AtomicU64 = AtomicU64::new(0);
 static KERNEL_THREAD_TEST_A: AtomicU64 = AtomicU64::new(0);
 static KERNEL_THREAD_TEST_B: AtomicU64 = AtomicU64::new(0);
+static MEMORY_TEST_RUNS: AtomicU64 = AtomicU64::new(0);
+static MEMORY_TEST_FAILURES: AtomicU64 = AtomicU64::new(0);
 
 #[used]
 #[unsafe(no_mangle)]
@@ -1103,6 +1112,108 @@ global_asm!(
     "ipc_test_payload: .ascii \"IPC!\"",
     ".global ipc_test_end",
     "ipc_test_end:",
+    ".global memory_test_start",
+    "memory_test_start:",
+    "mov edi, 1000",
+    "mov esi, 4096",
+    "mov eax, 12",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lmemory_test_fail",
+    "mov r12, rax",
+    "test r12, r12",
+    "jz .Lmemory_test_fail",
+    "cmp qword ptr [r12], 0",
+    "jne .Lmemory_test_fail",
+    "mov dword ptr [r12], 0x5a5a1234",
+    "cmp dword ptr [r12], 0x5a5a1234",
+    "jne .Lmemory_test_fail",
+    "mov rdi, r12",
+    "mov esi, 1000",
+    "mov eax, 13",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lmemory_test_fail",
+    "mov rdi, r12",
+    "mov esi, 1000",
+    "mov eax, 13",
+    "syscall",
+    "cmp rdx, 22",
+    "jne .Lmemory_test_fail",
+    "mov edi, 1000",
+    "mov esi, 4096",
+    "mov eax, 12",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lmemory_test_fail",
+    "cmp rax, r12",
+    "jne .Lmemory_test_fail",
+    "mov rdi, rax",
+    "mov esi, 1000",
+    "mov eax, 13",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lmemory_test_fail",
+    "xor edi, edi",
+    "mov esi, 4096",
+    "xor edx, edx",
+    "xor ecx, ecx",
+    "xor r8d, r8d",
+    "mov eax, 10",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lmemory_test_fail",
+    "mov r12, rax",
+    "mov rdi, r12",
+    "mov esi, 4096",
+    "mov edx, 1",
+    "mov eax, 40",
+    "syscall",
+    "cmp rdx, 95",
+    "jne .Lmemory_test_fail",
+    "mov rdi, r12",
+    "mov esi, 4096",
+    "mov eax, 11",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lmemory_test_fail",
+    "mov rdi, r12",
+    "mov esi, 4096",
+    "mov eax, 11",
+    "syscall",
+    "cmp rdx, 22",
+    "jne .Lmemory_test_fail",
+    "xor edi, edi",
+    "mov rsi, 0x0000800000000000",
+    "xor edx, edx",
+    "mov eax, 38",
+    "syscall",
+    "cmp rdx, 12",
+    "jne .Lmemory_test_fail",
+    "mov rdi, 0x0000400000000000",
+    "mov esi, 4096",
+    "mov eax, 13",
+    "syscall",
+    "cmp rdx, 22",
+    "jne .Lmemory_test_fail",
+    "mov edi, 4096",
+    "mov esi, 4096",
+    "mov eax, 12",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lmemory_test_fail",
+    "test rax, rax",
+    "jz .Lmemory_test_fail",
+    "xor edi, edi",
+    "xor eax, eax",
+    "syscall",
+    ".Lmemory_test_fail:",
+    "mov edi, 1",
+    "xor eax, eax",
+    "syscall",
+    ".Lmemory_test_hang: jmp .Lmemory_test_hang",
+    ".global memory_test_end",
+    "memory_test_end:",
     ".global fault_survivor_test_start",
     "fault_survivor_test_start:",
     "xor rdi, rdi",
@@ -1155,6 +1266,8 @@ unsafe extern "C" {
     static launcher_exit_seven_end: u8;
     static ipc_test_start: u8;
     static ipc_test_end: u8;
+    static memory_test_start: u8;
+    static memory_test_end: u8;
     static fault_survivor_test_start: u8;
     static fault_survivor_test_end: u8;
 }
@@ -1330,6 +1443,7 @@ extern "C" fn kernel_run_loop() {
             let mut fault_survivor_test_finished = false;
             let mut init_process_finished = false;
             let mut ipc_test_finished = false;
+            let mut memory_test_finished = false;
             unsafe {
                 let proc = &mut *core::ptr::addr_of_mut!(SPAWNED[slot]);
                 if proc.used && proc.pid == process.pid {
@@ -1404,6 +1518,10 @@ extern "C" fn kernel_run_loop() {
                         proc.ipc_test_process = false;
                         ipc_test_finished = true;
                     }
+                    if proc.memory_test_process && proc.exited {
+                        proc.memory_test_process = false;
+                        memory_test_finished = true;
+                    }
                 }
             }
             if !still_ready {
@@ -1412,6 +1530,9 @@ extern "C" fn kernel_run_loop() {
             unlock_kernel();
             if root_to_free != 0 && !unsafe { free_user_address_space(root_to_free) } {
                 halt();
+            }
+            if root_to_free != 0 {
+                clear_heap_blocks_for_process(process.pid);
             }
             if !self_test_finished {
                 lock_kernel();
@@ -1529,6 +1650,37 @@ extern "C" fn kernel_run_loop() {
                 }
                 unlock_kernel();
                 draw_ipc_test_status(exit_code == 0);
+                MEMORY_TEST_RUNS.store(0, Ordering::Relaxed);
+                MEMORY_TEST_FAILURES.store(0, Ordering::Relaxed);
+                if !queue_memory_self_test() {
+                    draw_memory_test_status(false);
+                }
+            }
+            if memory_test_finished {
+                lock_kernel();
+                unsafe {
+                    let proc = &mut *core::ptr::addr_of_mut!(SPAWNED[slot]);
+                    if proc.used && proc.pid == process.pid {
+                        *proc = SpawnedProc::empty();
+                        PROC_NAMES[slot] = [0; MAX_PROC_NAME];
+                        PROC_NAME_LENS[slot] = 0;
+                    }
+                }
+                unlock_kernel();
+                if exit_code != 0 {
+                    MEMORY_TEST_FAILURES.fetch_add(1, Ordering::Relaxed);
+                }
+                let completed = MEMORY_TEST_RUNS.fetch_add(1, Ordering::AcqRel) + 1;
+                if completed < MEMORY_TEST_RUN_COUNT {
+                    if !queue_memory_self_test() {
+                        MEMORY_TEST_FAILURES.fetch_add(1, Ordering::Relaxed);
+                        draw_memory_test_status(false);
+                    }
+                } else {
+                    draw_memory_test_status(
+                        MEMORY_TEST_FAILURES.load(Ordering::Acquire) == 0,
+                    );
+                }
             }
         } else {
             interrupts::wait_for_interrupt();
@@ -1746,6 +1898,34 @@ fn draw_ipc_test_status(passed: bool) {
         console.pixel_format,
         Console::LEFT,
         168,
+        text,
+        red,
+        green,
+        0x40,
+    );
+}
+
+fn draw_memory_test_status(passed: bool) {
+    let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
+    if console.is_null() {
+        return;
+    }
+    let console = unsafe { &*console };
+    let (text, red, green) = if passed {
+        ("M9 virtual memory: PASS", 0x40, 0xFF)
+    } else {
+        ("M9 virtual memory: FAIL", 0xFF, 0x40)
+    };
+    debug_write(text);
+    debug_write("\n");
+    draw_text(
+        console.address,
+        console.width,
+        console.height,
+        console.pitch,
+        console.pixel_format,
+        Console::LEFT,
+        184,
         text,
         red,
         green,
@@ -2830,6 +3010,7 @@ fn queue_boot_self_test(kind: BootSelfTest) -> bool {
                     && index == 1,
                 init_process: false,
                 ipc_test_process: false,
+                memory_test_process: false,
                 wait_pid: 0,
                 wait_status_ptr: 0,
                 waited: false,
@@ -2900,6 +3081,7 @@ fn queue_init_process() -> bool {
             fault_survivor_test: false,
             init_process: true,
             ipc_test_process: false,
+            memory_test_process: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,
@@ -2951,11 +3133,64 @@ fn queue_ipc_self_test() -> bool {
             fault_survivor_test: false,
             init_process: false,
             ipc_test_process: true,
+            memory_test_process: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,
         };
         let name = b"m8-ipc-test";
+        PROC_NAMES[slot][..name.len()].copy_from_slice(name);
+        PROC_NAME_LENS[slot] = name.len();
+        core::ptr::addr_of_mut!(SCHEDULER_CURSOR)
+            .write_volatile((slot + MAX_SPAWNED - 1) % MAX_SPAWNED);
+    }
+    unlock_kernel();
+    true
+}
+
+fn queue_memory_self_test() -> bool {
+    let (entry, address_space_root) = match load_user_elf(b"/bin/memory-test") {
+        Ok(program) => program,
+        Err(_) => return false,
+    };
+
+    lock_kernel();
+    let slot = (0..MAX_SPAWNED).find(|&index| unsafe { !SPAWNED[index].used });
+    let Some(slot) = slot else {
+        unlock_kernel();
+        if !unsafe { free_user_address_space(address_space_root) } {
+            halt();
+        }
+        return false;
+    };
+
+    let pid = NEXT_SPAWN_PID.fetch_add(1, Ordering::Relaxed);
+    unsafe {
+        SPAWNED[slot] = SpawnedProc {
+            used: true,
+            pid,
+            parent_pid: 0,
+            exited: false,
+            exit_code: 0,
+            ready: true,
+            blocked: false,
+            entry,
+            address_space_root,
+            heap_next: USER_STACK_TOP,
+            context: UserContext::empty(),
+            context_valid: false,
+            scheduler_test: false,
+            preemption_test: false,
+            user_fault_test: false,
+            fault_survivor_test: false,
+            init_process: false,
+            ipc_test_process: false,
+            memory_test_process: true,
+            wait_pid: 0,
+            wait_status_ptr: 0,
+            waited: false,
+        };
+        let name = b"m9-memory-test";
         PROC_NAMES[slot][..name.len()].copy_from_slice(name);
         PROC_NAME_LENS[slot] = name.len();
         core::ptr::addr_of_mut!(SCHEDULER_CURSOR)
@@ -3898,6 +4133,7 @@ fn syscall_exec(path_ptr: u64, path_len: u64, _argv_ptr: u64, _flags: u64) -> sy
             fault_survivor_test: false,
             init_process: false,
             ipc_test_process: false,
+            memory_test_process: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,
@@ -6685,8 +6921,7 @@ fn virtual_protect(address: u64, length: u64, _prot: u64) -> syscall::SyscallRes
     if address < USER_CODE_BASE || end > heap_end {
         return syscall_error(syscall::ENOMEM);
     }
-    // Page-level protection flags are not yet differentiated; mapped user pages are RW.
-    syscall::SyscallResult { value: 0, error: 0 }
+    syscall_error(syscall::ENOTSUP)
 }
 
 fn truncate_handle(handle: u64, _length: u64) -> syscall::SyscallResult {
@@ -7312,6 +7547,23 @@ fn init_fs() {
             return;
         };
         FS_FILES[ipc_index].size = ipc_size;
+
+        let Some(memory_index) = fs_create(b"/bin/memory-test", false) else {
+            return;
+        };
+        let memory_code = core::slice::from_raw_parts(
+            core::ptr::addr_of!(memory_test_start),
+            core::ptr::addr_of!(memory_test_end) as usize
+                - core::ptr::addr_of!(memory_test_start) as usize,
+        );
+        let Some(memory_size) = elf::build_embedded_executable(
+            &mut FS_FILES[memory_index].data,
+            memory_code,
+            USER_CODE_BASE,
+        ) else {
+            return;
+        };
+        FS_FILES[memory_index].size = memory_size;
         FS_INIT = true;
     }
 }
@@ -7714,26 +7966,56 @@ fn sys_heap_alloc(size: u64, _alignment: u64) -> syscall::SyscallResult {
     let Some(aligned) = align_up_page(size) else {
         return syscall_error(syscall::ENOMEM);
     };
+    let owner_pid = CURRENT_PID.load(Ordering::Acquire);
+    if owner_pid == 0 {
+        return syscall_error(syscall::ESRCH);
+    }
+
+    lock_kernel();
+    let slot = (0..MAX_HEAP_BLOCKS).find(|&index| unsafe { !HEAP_BLOCKS[index].used });
+    let Some(slot) = slot else {
+        unlock_kernel();
+        return syscall_error(syscall::ENOMEM);
+    };
+    unsafe {
+        HEAP_BLOCKS[slot] = HeapBlock {
+            used: true,
+            busy: true,
+            owner_pid,
+            addr: 0,
+            size: 0,
+        };
+    }
+    unlock_kernel();
+
     let alloc = virtual_alloc(0, aligned, 0);
     if alloc.error != 0 {
+        lock_kernel();
+        unsafe {
+            HEAP_BLOCKS[slot] = HeapBlock::empty();
+        }
+        unlock_kernel();
         return alloc;
     }
+
     lock_kernel();
-    for i in 0..MAX_HEAP_BLOCKS {
-        if unsafe { !HEAP_BLOCKS[i].used } {
-            unsafe {
-                HEAP_BLOCKS[i] = HeapBlock {
-                    used: true,
-                    addr: alloc.value,
-                    size: aligned,
-                };
-            }
-            unlock_kernel();
-            return syscall::SyscallResult {
-                value: alloc.value,
-                error: 0,
-            };
+    let reservation_valid = unsafe {
+        HEAP_BLOCKS[slot].used
+            && HEAP_BLOCKS[slot].busy
+            && HEAP_BLOCKS[slot].owner_pid == owner_pid
+            && HEAP_BLOCKS[slot].addr == 0
+    };
+    if !reservation_valid {
+        unlock_kernel();
+        if free_user_virtual_range(alloc.value, aligned).is_err() {
+            halt();
         }
+        return syscall_error(syscall::EIO);
+    }
+    unsafe {
+        HEAP_BLOCKS[slot].addr = alloc.value;
+        HEAP_BLOCKS[slot].size = aligned;
+        HEAP_BLOCKS[slot].busy = false;
     }
     unlock_kernel();
     syscall::SyscallResult {
@@ -7746,19 +8028,67 @@ fn sys_heap_free(address: u64, _size: u64) -> syscall::SyscallResult {
     if address == 0 {
         return syscall_error(syscall::EINVAL);
     }
+    let owner_pid = CURRENT_PID.load(Ordering::Acquire);
+    if owner_pid == 0 {
+        return syscall_error(syscall::ESRCH);
+    }
+
     lock_kernel();
-    for i in 0..MAX_HEAP_BLOCKS {
-        if unsafe { HEAP_BLOCKS[i].used && HEAP_BLOCKS[i].addr == address } {
-            unsafe {
-                HEAP_BLOCKS[i].used = false;
+    let mut slot = None;
+    for index in 0..MAX_HEAP_BLOCKS {
+        let block = unsafe { HEAP_BLOCKS[index] };
+        if block.used && !block.busy && block.owner_pid == owner_pid && block.addr == address {
+            slot = Some((index, block.size));
+            break;
+        }
+    }
+    let Some((slot, block_size)) = slot else {
+        unlock_kernel();
+        return syscall_error(syscall::EINVAL);
+    };
+    if _size != 0 && align_up_page(_size) != Some(block_size) {
+        unlock_kernel();
+        return syscall_error(syscall::EINVAL);
+    }
+    unsafe {
+        HEAP_BLOCKS[slot].busy = true;
+    }
+    unlock_kernel();
+
+    let result = free_user_virtual_range(address, block_size);
+    lock_kernel();
+    let block_matches = unsafe {
+        HEAP_BLOCKS[slot].used
+            && HEAP_BLOCKS[slot].busy
+            && HEAP_BLOCKS[slot].owner_pid == owner_pid
+            && HEAP_BLOCKS[slot].addr == address
+    };
+    if block_matches {
+        unsafe {
+            if result.is_ok() {
+                HEAP_BLOCKS[slot] = HeapBlock::empty();
+            } else {
+                HEAP_BLOCKS[slot].busy = false;
             }
-            unlock_kernel();
-            return syscall::SyscallResult { value: 0, error: 0 };
         }
     }
     unlock_kernel();
-    // Not tracked as heap block; treat as no-op success for bump-allocator compatibility.
-    syscall::SyscallResult { value: 0, error: 0 }
+    match result {
+        Ok(()) => syscall::SyscallResult { value: 0, error: 0 },
+        Err(error) => syscall_error(error),
+    }
+}
+
+fn clear_heap_blocks_for_process(owner_pid: u64) {
+    lock_kernel();
+    unsafe {
+        for index in 0..MAX_HEAP_BLOCKS {
+            if HEAP_BLOCKS[index].used && HEAP_BLOCKS[index].owner_pid == owner_pid {
+                HEAP_BLOCKS[index] = HeapBlock::empty();
+            }
+        }
+    }
+    unlock_kernel();
 }
 
 fn read_tsc() -> u64 {
@@ -7859,6 +8189,7 @@ fn sys_spawn(path_ptr: u64, path_len: u64, _argv_ptr: u64, _flags: u64) -> sysca
             fault_survivor_test: false,
             init_process: false,
             ipc_test_process: false,
+            memory_test_process: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,
