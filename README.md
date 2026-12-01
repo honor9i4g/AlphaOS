@@ -14,7 +14,8 @@ without losing the existing QEMU-testable shell.
   M1 app-execution foundations (spawn/exec/wait/exit-to-kernel resume path),
   the M6 boot init and userspace launcher, and M7 cooperative kernel-thread
   foundations plus M8 message-channel and semaphore primitives and M9 heap
-  allocation tracking and virtual-memory map/unmap operations.
+  allocation tracking and virtual-memory map/unmap operations, plus M10
+  ATA disk-backed RAMFS snapshots.
 - **Not yet a full app-capable OS**: running Paint/Calculator-style or
   third-party apps smoothly still requires major layers: preemptive and
   user-managed threads, per-process FPU/SIMD state, SMP scheduling, userspace
@@ -27,8 +28,9 @@ without losing the existing QEMU-testable shell.
   self-tests verify M3 private mappings/cooperative switching, M4 preemptive
   ring-3 switching, M5 user-fault isolation, M6 init launching a userspace ELF,
   M7 process lifecycle and cooperative kernel-thread switching, and M8 IPC
-  channel/semaphore behavior, and M9 heap/page lifecycle checks; an interactive
-  shell and a stable OS are still outstanding.
+  channel/semaphore behavior, M9 heap/page lifecycle checks, and M10 persistent
+  RAMFS snapshots across QEMU boots; an interactive shell and a stable OS are
+  still outstanding.
 
 ## Freestanding syscall ABI
 
@@ -154,7 +156,7 @@ after init and the launched child complete successfully.
 
 This is a minimal boot-time launcher, not an interactive shell or a general
 userspace distribution. Loading external programs, libc/SDK support, and a
-persistent filesystem remain future work.
+general-purpose persistent filesystem remain future work.
 
 ## M7 process lifecycle and cooperative kernel threads (complete)
 
@@ -202,6 +204,22 @@ one heap allocation behind, checking that process exit reclaims memory and
 allocation bookkeeping. QEMU reports `M9 virtual memory: PASS` only when these
 checks succeed. This does not yet provide demand paging, guard pages, or
 per-mapping protection controls.
+
+## M10 ATA storage and persistent RAMFS snapshots (verified)
+
+The freestanding kernel probes the primary IDE slave with ATA PIO. RAMFS can be
+saved to a custom two-slot snapshot format when userspace calls `FileFlush`;
+the next boot selects the newest valid snapshot using its generation and
+checksum. Writes target the inactive slot and write its header last, preserving
+the previous snapshot if a write is interrupted. File handles also enforce
+their requested read/write access modes.
+
+This is a prototype, not a general disk filesystem: it uses the first 72
+sectors of the primary IDE slave, does not parse partitions or FAT, and stores
+at most 16 entries with 1 KiB of data per file. Use only a dedicated blank
+test disk; attaching a disk with valuable data can overwrite its partition
+metadata and contents. The QEMU self-test writes `/m10-persist`, then verifies
+the marker and read/write permissions after a second boot.
 
 Run the focused ELF validation tests from the repository root:
 
@@ -293,6 +311,7 @@ kernel/
   src/video.rs                Framebuffer drawing helpers
 kernel-freestanding/
   src/main.rs                 Freestanding kernel, syscall dispatch, M1 exec path
+  src/storage.rs              ATA PIO primary-slave block-device driver
   src/keyboard.rs             PS/2 keyboard/input queue
   linker-x86_64.ld            x86-64 kernel ELF linker layout
   syscall-abi/                Shared syscall ABI IDs/metadata/tests

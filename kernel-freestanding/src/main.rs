@@ -9,6 +9,7 @@ mod input;
 mod interrupts;
 mod keyboard;
 mod ps2;
+mod storage;
 
 use alphaos_syscall_abi as syscall;
 use core::arch::{asm, global_asm};
@@ -104,6 +105,16 @@ const MAX_KERNEL_THREADS: usize = 4;
 const KERNEL_THREAD_STACK_SIZE: usize = 16 * 1024;
 const MAX_HEAP_BLOCKS: usize = 32;
 const MEMORY_TEST_RUN_COUNT: u64 = MAX_HEAP_BLOCKS as u64 + 1;
+const STORAGE_RECORD_SIZE: usize = 8 + 64 + MAX_FILE_SIZE;
+const STORAGE_PAYLOAD_SIZE: usize = MAX_FS_FILES * STORAGE_RECORD_SIZE;
+const STORAGE_PAYLOAD_SECTORS: u64 = (STORAGE_PAYLOAD_SIZE as u64 + 511) / 512;
+const STORAGE_SLOT_SECTORS: u64 = STORAGE_PAYLOAD_SECTORS + 1;
+const STORAGE_REQUIRED_SECTORS: u64 = STORAGE_SLOT_SECTORS * 2;
+const STORAGE_VOLUME_UNAVAILABLE: u8 = 0;
+const STORAGE_VOLUME_FRESH: u8 = 1;
+const STORAGE_VOLUME_MOUNTED: u8 = 2;
+const STORAGE_VOLUME_CORRUPT: u8 = 3;
+const STORAGE_VOLUME_TOO_SMALL: u8 = 4;
 
 #[derive(Clone, Copy)]
 struct PipeSlot {
@@ -327,6 +338,7 @@ struct SpawnedProc {
     init_process: bool,
     ipc_test_process: bool,
     memory_test_process: bool,
+    storage_test_process: bool,
     wait_pid: u64,
     wait_status_ptr: u64,
     waited: bool,
@@ -354,6 +366,7 @@ impl SpawnedProc {
             init_process: false,
             ipc_test_process: false,
             memory_test_process: false,
+            storage_test_process: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,
@@ -387,11 +400,15 @@ struct KernelThreadStack([u8; KERNEL_THREAD_STACK_SIZE]);
 
 static mut FS_FILES: [FsFile; MAX_FS_FILES] = [FsFile::empty(); MAX_FS_FILES];
 static mut FS_INIT: bool = false;
+static STORAGE_VOLUME_STATE: AtomicU8 = AtomicU8::new(STORAGE_VOLUME_UNAVAILABLE);
+static STORAGE_ACTIVE_SLOT: AtomicU8 = AtomicU8::new(1);
+static STORAGE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static mut OPEN_FILES: [OpenFile; MAX_OPEN_FILES] = [OpenFile::empty(); MAX_OPEN_FILES];
 static mut HEAP_BLOCKS: [HeapBlock; MAX_HEAP_BLOCKS] = [HeapBlock::empty(); MAX_HEAP_BLOCKS];
 static mut SPAWNED: [SpawnedProc; MAX_SPAWNED] = [SpawnedProc::empty(); MAX_SPAWNED];
 static mut KERNEL_THREADS: [KernelThread; MAX_KERNEL_THREADS] =
     [KernelThread::empty(); MAX_KERNEL_THREADS];
+static mut STORAGE_BUFFER: [u8; STORAGE_PAYLOAD_SIZE] = [0; STORAGE_PAYLOAD_SIZE];
 static mut KERNEL_THREAD_STACKS: [KernelThreadStack; MAX_KERNEL_THREADS] =
     [const { KernelThreadStack([0; KERNEL_THREAD_STACK_SIZE]) }; MAX_KERNEL_THREADS];
 static mut KERNEL_THREAD_CURRENT: usize = usize::MAX;
@@ -1214,6 +1231,127 @@ global_asm!(
     ".Lmemory_test_hang: jmp .Lmemory_test_hang",
     ".global memory_test_end",
     "memory_test_end:",
+    ".global m10_storage_test_start",
+    "m10_storage_test_start:",
+    "mov r15d, 21",
+    "lea rdi, [rip + m10_storage_path]",
+    "mov esi, 12",
+    "mov edx, 1",
+    "xor ecx, ecx",
+    "mov eax, 3",
+    "syscall",
+    "cmp rdx, 2",
+    "je .Lm10_storage_seed",
+    "test rdx, rdx",
+    "jz .Lm10_storage_opened",
+    "mov edi, edx",
+    "xor eax, eax",
+    "syscall",
+    ".Lm10_storage_opened:",
+    "mov r12, rax",
+    "sub rsp, 16",
+    "mov rdi, r12",
+    "mov rsi, rsp",
+    "mov r15d, 23",
+    "mov rdi, r12",
+    "mov rsi, rsp",
+    "mov edx, 8",
+    "mov eax, 5",
+    "syscall",
+    "cmp rax, 8",
+    "jne .Lm10_storage_fail",
+    "mov r15d, 24",
+    "mov rbx, 0x45524f545330314d",
+    "cmp qword ptr [rsp], rbx",
+    "jne .Lm10_storage_fail",
+    "mov r15d, 25",
+    "mov rdi, r12",
+    "lea rsi, [rip + m10_storage_payload]",
+    "mov edx, 8",
+    "mov eax, 6",
+    "syscall",
+    "cmp rdx, 9",
+    "jne .Lm10_storage_fail",
+    "mov r15d, 26",
+    "mov rdi, r12",
+    "mov eax, 4",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lm10_storage_fail",
+    "mov r15d, 27",
+    "xor edi, edi",
+    "xor eax, eax",
+    "syscall",
+    ".Lm10_storage_seed:",
+    "mov r15d, 28",
+    "lea rdi, [rip + m10_storage_path]",
+    "mov esi, 12",
+    "mov edx, 14",
+    "xor ecx, ecx",
+    "mov eax, 3",
+    "syscall",
+    "test rdx, rdx",
+    "jz .Lm10_storage_created",
+    "mov edi, edx",
+    "xor eax, eax",
+    "syscall",
+    ".Lm10_storage_created:",
+    "mov r12, rax",
+    "mov r15d, 22",
+    "sub rsp, 16",
+    "mov rdi, r12",
+    "mov rsi, rsp",
+    "mov edx, 1",
+    "mov eax, 5",
+    "syscall",
+    "cmp rdx, 9",
+    "jne .Lm10_storage_fail",
+    "mov r15d, 29",
+    "mov rdi, r12",
+    "lea rsi, [rip + m10_storage_payload]",
+    "mov edx, 8",
+    "mov eax, 6",
+    "syscall",
+    "cmp rax, 8",
+    "je .Lm10_storage_write_succeeded",
+    "test rdx, rdx",
+    "jz .Lm10_storage_short_write",
+    "mov edi, edx",
+    "xor eax, eax",
+    "syscall",
+    ".Lm10_storage_short_write:",
+    "mov edi, 31",
+    "xor eax, eax",
+    "syscall",
+    ".Lm10_storage_write_succeeded:",
+    "mov r15d, 20",
+    "mov rdi, r12",
+    "mov eax, 216",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lm10_storage_flush_fail",
+    "mov r15d, 30",
+    "mov rdi, r12",
+    "mov eax, 4",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lm10_storage_fail",
+    "mov edi, 10",
+    "xor eax, eax",
+    "syscall",
+    ".Lm10_storage_flush_fail:",
+    "mov edi, 20",
+    "xor eax, eax",
+    "syscall",
+    ".Lm10_storage_fail:",
+    "mov edi, r15d",
+    "xor eax, eax",
+    "syscall",
+    "6: jmp 6b",
+    "m10_storage_path: .ascii \"/m10-persist\"",
+    "m10_storage_payload: .ascii \"M10STORE\"",
+    ".global m10_storage_test_end",
+    "m10_storage_test_end:",
     ".global fault_survivor_test_start",
     "fault_survivor_test_start:",
     "xor rdi, rdi",
@@ -1268,6 +1406,8 @@ unsafe extern "C" {
     static ipc_test_end: u8;
     static memory_test_start: u8;
     static memory_test_end: u8;
+    static m10_storage_test_start: u8;
+    static m10_storage_test_end: u8;
     static fault_survivor_test_start: u8;
     static fault_survivor_test_end: u8;
 }
@@ -1444,6 +1584,7 @@ extern "C" fn kernel_run_loop() {
             let mut init_process_finished = false;
             let mut ipc_test_finished = false;
             let mut memory_test_finished = false;
+            let mut storage_test_finished = false;
             unsafe {
                 let proc = &mut *core::ptr::addr_of_mut!(SPAWNED[slot]);
                 if proc.used && proc.pid == process.pid {
@@ -1521,6 +1662,10 @@ extern "C" fn kernel_run_loop() {
                     if proc.memory_test_process && proc.exited {
                         proc.memory_test_process = false;
                         memory_test_finished = true;
+                    }
+                    if proc.storage_test_process && proc.exited {
+                        proc.storage_test_process = false;
+                        storage_test_finished = true;
                     }
                 }
             }
@@ -1677,10 +1822,24 @@ extern "C" fn kernel_run_loop() {
                         draw_memory_test_status(false);
                     }
                 } else {
-                    draw_memory_test_status(
-                        MEMORY_TEST_FAILURES.load(Ordering::Acquire) == 0,
-                    );
+                    draw_memory_test_status(MEMORY_TEST_FAILURES.load(Ordering::Acquire) == 0);
+                    if !queue_storage_self_test() {
+                        draw_storage_test_status(1);
+                    }
                 }
+            }
+            if storage_test_finished {
+                lock_kernel();
+                unsafe {
+                    let proc = &mut *core::ptr::addr_of_mut!(SPAWNED[slot]);
+                    if proc.used && proc.pid == process.pid {
+                        *proc = SpawnedProc::empty();
+                        PROC_NAMES[slot] = [0; MAX_PROC_NAME];
+                        PROC_NAME_LENS[slot] = 0;
+                    }
+                }
+                unlock_kernel();
+                draw_storage_test_status(exit_code);
             }
         } else {
             interrupts::wait_for_interrupt();
@@ -1931,6 +2090,65 @@ fn draw_memory_test_status(passed: bool) {
         green,
         0x40,
     );
+}
+
+fn draw_storage_test_status(exit_code: u64) {
+    let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
+    if console.is_null() {
+        return;
+    }
+    let console = unsafe { &*console };
+    let (text, red, green) = match exit_code {
+        0 => ("M10 storage: PASS", 0x40, 0xFF),
+        10 => ("M10 storage: SEEDED (reboot to verify)", 0xFF, 0xFF),
+        20 => ("M10 storage: FLUSH FAIL", 0xFF, 0x40),
+        21 => ("M10 storage: LOOKUP OPEN FAIL", 0xFF, 0x40),
+        22 => ("M10 storage: WRITE-ONLY READ CHECK FAIL", 0xFF, 0x40),
+        23 => ("M10 storage: READ FAIL", 0xFF, 0x40),
+        24 => ("M10 storage: DATA MISMATCH", 0xFF, 0x40),
+        25 => ("M10 storage: READ-ONLY WRITE CHECK FAIL", 0xFF, 0x40),
+        26 | 30 => ("M10 storage: CLOSE FAIL", 0xFF, 0x40),
+        29 => ("M10 storage: WRITE FAIL", 0xFF, 0x40),
+        2 => ("M10 storage: NO ENTRY", 0xFF, 0x40),
+        12 => ("M10 storage: OUT OF MEMORY", 0xFF, 0x40),
+        14 => ("M10 storage: BAD USER PATH", 0xFF, 0x40),
+        28 => ("M10 storage: NO SPACE", 0xFF, 0x40),
+        _ => ("M10 storage: FAIL", 0xFF, 0x40),
+    };
+    debug_write(text);
+    debug_write("\n");
+    debug_write("M10 storage exit code: ");
+    debug_write_decimal(exit_code);
+    debug_write("\n");
+    draw_text(
+        console.address,
+        console.width,
+        console.height,
+        console.pitch,
+        console.pixel_format,
+        Console::LEFT,
+        200,
+        text,
+        red,
+        green,
+        0x40,
+    );
+}
+
+fn debug_write_decimal(mut value: u64) {
+    let mut digits = [0u8; 20];
+    let mut cursor = digits.len();
+    loop {
+        cursor -= 1;
+        digits[cursor] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    if let Ok(text) = core::str::from_utf8(&digits[cursor..]) {
+        debug_write(text);
+    }
 }
 
 extern "C" fn kernel_user_exception_report(
@@ -3011,6 +3229,7 @@ fn queue_boot_self_test(kind: BootSelfTest) -> bool {
                 init_process: false,
                 ipc_test_process: false,
                 memory_test_process: false,
+                storage_test_process: false,
                 wait_pid: 0,
                 wait_status_ptr: 0,
                 waited: false,
@@ -3082,6 +3301,7 @@ fn queue_init_process() -> bool {
             init_process: true,
             ipc_test_process: false,
             memory_test_process: false,
+            storage_test_process: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,
@@ -3134,6 +3354,7 @@ fn queue_ipc_self_test() -> bool {
             init_process: false,
             ipc_test_process: true,
             memory_test_process: false,
+            storage_test_process: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,
@@ -3186,11 +3407,65 @@ fn queue_memory_self_test() -> bool {
             init_process: false,
             ipc_test_process: false,
             memory_test_process: true,
+            storage_test_process: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,
         };
         let name = b"m9-memory-test";
+        PROC_NAMES[slot][..name.len()].copy_from_slice(name);
+        PROC_NAME_LENS[slot] = name.len();
+        core::ptr::addr_of_mut!(SCHEDULER_CURSOR)
+            .write_volatile((slot + MAX_SPAWNED - 1) % MAX_SPAWNED);
+    }
+    unlock_kernel();
+    true
+}
+
+fn queue_storage_self_test() -> bool {
+    let (entry, address_space_root) = match load_user_elf(b"/bin/storage-test") {
+        Ok(program) => program,
+        Err(_) => return false,
+    };
+
+    lock_kernel();
+    let slot = (0..MAX_SPAWNED).find(|&index| unsafe { !SPAWNED[index].used });
+    let Some(slot) = slot else {
+        unlock_kernel();
+        if !unsafe { free_user_address_space(address_space_root) } {
+            halt();
+        }
+        return false;
+    };
+
+    let pid = NEXT_SPAWN_PID.fetch_add(1, Ordering::Relaxed);
+    unsafe {
+        SPAWNED[slot] = SpawnedProc {
+            used: true,
+            pid,
+            parent_pid: 0,
+            exited: false,
+            exit_code: 0,
+            ready: true,
+            blocked: false,
+            entry,
+            address_space_root,
+            heap_next: USER_STACK_TOP,
+            context: UserContext::empty(),
+            context_valid: false,
+            scheduler_test: false,
+            preemption_test: false,
+            user_fault_test: false,
+            fault_survivor_test: false,
+            init_process: false,
+            ipc_test_process: false,
+            memory_test_process: false,
+            storage_test_process: true,
+            wait_pid: 0,
+            wait_status_ptr: 0,
+            waited: false,
+        };
+        let name = b"m10-storage-test";
         PROC_NAMES[slot][..name.len()].copy_from_slice(name);
         PROC_NAME_LENS[slot] = name.len();
         core::ptr::addr_of_mut!(SCHEDULER_CURSOR)
@@ -3685,7 +3960,15 @@ fn syscall_statfs(_path_ptr: u64, info_ptr: u64) -> SyscallResult {
     SyscallResult::success(0)
 }
 
-fn syscall_fsync(_handle: u64) -> SyscallResult { SyscallResult::success(0) }
+fn syscall_fsync(handle: u64) -> SyscallResult {
+    if file_handle_slot(handle).is_none() {
+        return syscall_error(syscall::EBADF);
+    }
+    match storage_persist_fs() {
+        Ok(()) => SyscallResult::success(0),
+        Err(error) => syscall_error(error),
+    }
+}
 
 fn syscall_poll(fds_ptr: u64, fds_len: u64, _timeout_ms: u64) -> SyscallResult {
     if fds_len == 0 { return SyscallResult::success(0); }
@@ -4134,6 +4417,7 @@ fn syscall_exec(path_ptr: u64, path_len: u64, _argv_ptr: u64, _flags: u64) -> sy
             init_process: false,
             ipc_test_process: false,
             memory_test_process: false,
+            storage_test_process: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,
@@ -7452,12 +7736,286 @@ fn reboot_system(cmd: u64) -> syscall::SyscallResult {
     }
 }
 
+fn storage_mount_fs() {
+    let Some(sector_count) = storage::initialize() else {
+        debug_write("M10 ATA primary slave: absent\n");
+        STORAGE_VOLUME_STATE.store(STORAGE_VOLUME_UNAVAILABLE, Ordering::Release);
+        return;
+    };
+    if sector_count < STORAGE_REQUIRED_SECTORS {
+        debug_write("M10 ATA disk too small\n");
+        STORAGE_VOLUME_STATE.store(STORAGE_VOLUME_TOO_SMALL, Ordering::Release);
+        return;
+    }
+    debug_write("M10 ATA primary slave: found\n");
+
+    let mut best: Option<(usize, u64)> = None;
+    let mut invalid_slot_seen = false;
+    for slot in 0..2 {
+        match storage_validate_slot(slot) {
+            Ok(Some(generation)) => {
+                if best.map_or(true, |(_, best_generation)| generation > best_generation) {
+                    best = Some((slot, generation));
+                }
+            }
+            Ok(None) => {}
+            Err(()) => invalid_slot_seen = true,
+        }
+    }
+
+    if let Some((slot, generation)) = best {
+        if !storage_read_payload(slot) || !storage_decode_payload() {
+            STORAGE_VOLUME_STATE.store(STORAGE_VOLUME_CORRUPT, Ordering::Release);
+            return;
+        }
+        STORAGE_ACTIVE_SLOT.store(slot as u8, Ordering::Relaxed);
+        STORAGE_GENERATION.store(generation, Ordering::Relaxed);
+        STORAGE_VOLUME_STATE.store(STORAGE_VOLUME_MOUNTED, Ordering::Release);
+        debug_write("M10 filesystem snapshot: mounted\n");
+    } else if invalid_slot_seen {
+        STORAGE_VOLUME_STATE.store(STORAGE_VOLUME_CORRUPT, Ordering::Release);
+        debug_write("M10 filesystem snapshot: corrupt\n");
+    } else {
+        STORAGE_ACTIVE_SLOT.store(1, Ordering::Relaxed);
+        STORAGE_GENERATION.store(0, Ordering::Relaxed);
+        STORAGE_VOLUME_STATE.store(STORAGE_VOLUME_FRESH, Ordering::Release);
+        debug_write("M10 filesystem snapshot: blank\n");
+    }
+}
+
+fn storage_validate_slot(slot: usize) -> Result<Option<u64>, ()> {
+    let mut header = [0u8; 512];
+    if !storage::read_sector(storage_slot_base(slot), &mut header) {
+        return Err(());
+    }
+    if &header[..8] != b"ALPHAFS1" {
+        return Ok(None);
+    }
+    if storage_read_u32(&header, 8) != 1
+        || storage_read_u32(&header, 20) as usize != STORAGE_PAYLOAD_SIZE
+        || !storage_read_payload(slot)
+        || storage_checksum(STORAGE_PAYLOAD_SIZE) != storage_read_u32(&header, 24)
+        || !storage_validate_payload()
+    {
+        return Err(());
+    }
+    Ok(Some(storage_read_u64(&header, 12)))
+}
+
+fn storage_read_payload(slot: usize) -> bool {
+    let base = storage_slot_base(slot) + 1;
+    let buffer = core::ptr::addr_of_mut!(STORAGE_BUFFER).cast::<u8>();
+    let mut sector = [0u8; 512];
+    let mut offset = 0usize;
+    while offset < STORAGE_PAYLOAD_SIZE {
+        if !storage::read_sector(base + (offset / 512) as u64, &mut sector) {
+            return false;
+        }
+        let length = core::cmp::min(512, STORAGE_PAYLOAD_SIZE - offset);
+        unsafe {
+            core::ptr::copy_nonoverlapping(sector.as_ptr(), buffer.add(offset), length);
+        }
+        offset += length;
+    }
+    true
+}
+
+fn storage_validate_payload() -> bool {
+    let payload = unsafe {
+        core::slice::from_raw_parts(
+            core::ptr::addr_of!(STORAGE_BUFFER).cast::<u8>(),
+            STORAGE_PAYLOAD_SIZE,
+        )
+    };
+    for index in 0..MAX_FS_FILES {
+        let offset = index * STORAGE_RECORD_SIZE;
+        let used = payload[offset];
+        let is_dir = payload[offset + 1];
+        let name_len = u16::from_le_bytes([payload[offset + 2], payload[offset + 3]]) as usize;
+        let size = storage_read_u32(payload, offset + 4) as usize;
+        if used > 1 || is_dir > 1 || name_len > 64 || size > MAX_FILE_SIZE {
+            return false;
+        }
+        if used == 0 {
+            if is_dir != 0 || name_len != 0 || size != 0 {
+                return false;
+            }
+            continue;
+        }
+        if name_len == 0 || (is_dir != 0 && size != 0) {
+            return false;
+        }
+        let name = &payload[offset + 8..offset + 8 + name_len];
+        for previous in 0..index {
+            let previous_offset = previous * STORAGE_RECORD_SIZE;
+            if payload[previous_offset] == 1 {
+                let previous_len = u16::from_le_bytes([
+                    payload[previous_offset + 2],
+                    payload[previous_offset + 3],
+                ]) as usize;
+                if previous_len == name_len
+                    && &payload[previous_offset + 8..previous_offset + 8 + previous_len] == name
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn storage_decode_payload() -> bool {
+    if !storage_validate_payload() {
+        return false;
+    }
+    let payload = unsafe {
+        core::slice::from_raw_parts(
+            core::ptr::addr_of!(STORAGE_BUFFER).cast::<u8>(),
+            STORAGE_PAYLOAD_SIZE,
+        )
+    };
+    let mut files = [FsFile::empty(); MAX_FS_FILES];
+    for index in 0..MAX_FS_FILES {
+        let offset = index * STORAGE_RECORD_SIZE;
+        if payload[offset] == 0 {
+            continue;
+        }
+        let name_len = u16::from_le_bytes([payload[offset + 2], payload[offset + 3]]) as usize;
+        let size = storage_read_u32(payload, offset + 4) as usize;
+        let mut file = FsFile::empty();
+        file.used = true;
+        file.is_dir = payload[offset + 1] != 0;
+        file.name_len = name_len;
+        file.size = size;
+        file.name.copy_from_slice(&payload[offset + 8..offset + 72]);
+        file.data
+            .copy_from_slice(&payload[offset + 72..offset + STORAGE_RECORD_SIZE]);
+        files[index] = file;
+    }
+    unsafe {
+        core::ptr::addr_of_mut!(FS_FILES).write(files);
+    }
+    true
+}
+
+fn storage_persist_fs() -> Result<(), u64> {
+    match STORAGE_VOLUME_STATE.load(Ordering::Acquire) {
+        STORAGE_VOLUME_UNAVAILABLE => return Err(syscall::ENODEV),
+        STORAGE_VOLUME_TOO_SMALL => return Err(syscall::ENOSPC),
+        STORAGE_VOLUME_CORRUPT => return Err(syscall::EIO),
+        STORAGE_VOLUME_FRESH | STORAGE_VOLUME_MOUNTED => {}
+        _ => return Err(syscall::EIO),
+    }
+
+    lock_kernel();
+    storage_serialize_fs();
+    unlock_kernel();
+
+    let payload_checksum = storage_checksum(STORAGE_PAYLOAD_SIZE);
+    let current_slot = STORAGE_ACTIVE_SLOT.load(Ordering::Relaxed) as usize;
+    let target_slot = 1 - current_slot;
+    let generation = STORAGE_GENERATION.load(Ordering::Relaxed).wrapping_add(1);
+    let base = storage_slot_base(target_slot);
+    let buffer = core::ptr::addr_of!(STORAGE_BUFFER).cast::<u8>();
+    let mut sector = [0u8; 512];
+    let mut offset = 0usize;
+    while offset < STORAGE_PAYLOAD_SIZE {
+        sector.fill(0);
+        let length = core::cmp::min(512, STORAGE_PAYLOAD_SIZE - offset);
+        unsafe {
+            core::ptr::copy_nonoverlapping(buffer.add(offset), sector.as_mut_ptr(), length);
+        }
+        if !storage::write_sector(base + 1 + (offset / 512) as u64, &sector) {
+            return Err(syscall::EIO);
+        }
+        offset += length;
+    }
+
+    let mut header = [0u8; 512];
+    header[..8].copy_from_slice(b"ALPHAFS1");
+    header[8..12].copy_from_slice(&1u32.to_le_bytes());
+    header[12..20].copy_from_slice(&generation.to_le_bytes());
+    header[20..24].copy_from_slice(&(STORAGE_PAYLOAD_SIZE as u32).to_le_bytes());
+    header[24..28].copy_from_slice(&payload_checksum.to_le_bytes());
+    if !storage::write_sector(base, &header) {
+        return Err(syscall::EIO);
+    }
+    STORAGE_ACTIVE_SLOT.store(target_slot as u8, Ordering::Relaxed);
+    STORAGE_GENERATION.store(generation, Ordering::Relaxed);
+    STORAGE_VOLUME_STATE.store(STORAGE_VOLUME_MOUNTED, Ordering::Release);
+    Ok(())
+}
+
+fn storage_serialize_fs() {
+    let buffer = core::ptr::addr_of_mut!(STORAGE_BUFFER).cast::<u8>();
+    unsafe {
+        core::ptr::write_bytes(buffer, 0, STORAGE_PAYLOAD_SIZE);
+        let files = core::ptr::addr_of!(FS_FILES).cast::<FsFile>();
+        for index in 0..MAX_FS_FILES {
+            let file = &*files.add(index);
+            let offset = index * STORAGE_RECORD_SIZE;
+            buffer.add(offset).write(u8::from(file.used));
+            buffer.add(offset + 1).write(u8::from(file.is_dir));
+            let name_len = (file.name_len as u16).to_le_bytes();
+            let size = (file.size as u32).to_le_bytes();
+            core::ptr::copy_nonoverlapping(name_len.as_ptr(), buffer.add(offset + 2), 2);
+            core::ptr::copy_nonoverlapping(size.as_ptr(), buffer.add(offset + 4), 4);
+            core::ptr::copy_nonoverlapping(file.name.as_ptr(), buffer.add(offset + 8), 64);
+            core::ptr::copy_nonoverlapping(
+                file.data.as_ptr(),
+                buffer.add(offset + 72),
+                MAX_FILE_SIZE,
+            );
+        }
+    }
+}
+
+fn storage_checksum(length: usize) -> u32 {
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            core::ptr::addr_of!(STORAGE_BUFFER).cast::<u8>(),
+            length,
+        )
+    };
+    let mut checksum = 0x811C_9DC5u32;
+    for &byte in bytes {
+        checksum = (checksum ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+    }
+    checksum
+}
+
+fn storage_read_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+fn storage_read_u64(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+        bytes[offset + 4],
+        bytes[offset + 5],
+        bytes[offset + 6],
+        bytes[offset + 7],
+    ])
+}
+
+fn storage_slot_base(slot: usize) -> u64 {
+    slot as u64 * STORAGE_SLOT_SECTORS
+}
+
 fn init_fs() {
     unsafe {
         if FS_INIT {
             return;
         }
-        let mut i = 0usize;
+        storage_mount_fs();
         let entries: [(&[u8], bool, &[u8]); 7] = [
             (b"/", true, b""),
             (b"/dev", true, b""),
@@ -7467,17 +8025,16 @@ fn init_fs() {
             (b"/bin", true, b""),
             (b"/sbin", true, b""),
         ];
-        while i < entries.len() {
-            let (name, is_dir, data) = entries[i];
-            let f = &mut FS_FILES[i];
-            f.used = true;
+        for (name, is_dir, data) in entries {
+            let Some(index) = fs_create(name, is_dir) else {
+                return;
+            };
+            let f = &mut FS_FILES[index];
             f.is_dir = is_dir;
-            f.name_len = name.len().min(64);
-            f.name[..f.name_len].copy_from_slice(&name[..f.name_len]);
+            f.data = [0; MAX_FILE_SIZE];
             let dlen = data.len().min(MAX_FILE_SIZE);
             f.data[..dlen].copy_from_slice(&data[..dlen]);
             f.size = dlen;
-            i += 1;
         }
 
         let Some(init_index) = fs_create(b"/sbin/init", false) else {
@@ -7564,6 +8121,23 @@ fn init_fs() {
             return;
         };
         FS_FILES[memory_index].size = memory_size;
+
+        let Some(storage_index) = fs_create(b"/bin/storage-test", false) else {
+            return;
+        };
+        let storage_code = core::slice::from_raw_parts(
+            core::ptr::addr_of!(m10_storage_test_start),
+            core::ptr::addr_of!(m10_storage_test_end) as usize
+                - core::ptr::addr_of!(m10_storage_test_start) as usize,
+        );
+        let Some(storage_size) = elf::build_embedded_executable(
+            &mut FS_FILES[storage_index].data,
+            storage_code,
+            USER_CODE_BASE,
+        ) else {
+            return;
+        };
+        FS_FILES[storage_index].size = storage_size;
         FS_INIT = true;
     }
 }
@@ -7714,6 +8288,10 @@ fn sys_file_read(handle: u64, buffer: u64, length: u64) -> syscall::SyscallResul
     }
     lock_kernel();
     let of = unsafe { OPEN_FILES[slot] };
+    if of.flags & syscall::O_READ == 0 {
+        unlock_kernel();
+        return syscall_error(syscall::EBADF);
+    }
     let fs_idx = of.fs_index;
     let is_dir = unsafe { FS_FILES[fs_idx].is_dir };
     if is_dir {
@@ -7753,6 +8331,10 @@ fn sys_file_write(handle: u64, buffer: u64, length: u64) -> syscall::SyscallResu
     }
     lock_kernel();
     let of = unsafe { OPEN_FILES[slot] };
+    if of.flags & syscall::O_WRITE == 0 {
+        unlock_kernel();
+        return syscall_error(syscall::EBADF);
+    }
     let fs_idx = of.fs_index;
     let is_dir = unsafe { FS_FILES[fs_idx].is_dir };
     if is_dir {
@@ -8190,6 +8772,7 @@ fn sys_spawn(path_ptr: u64, path_len: u64, _argv_ptr: u64, _flags: u64) -> sysca
             init_process: false,
             ipc_test_process: false,
             memory_test_process: false,
+            storage_test_process: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,
