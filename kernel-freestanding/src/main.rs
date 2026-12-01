@@ -49,6 +49,7 @@ const USER_STACK_BASE: u64 = USER_REGION_END;
 const USER_STACK_TOP: u64 = USER_STACK_BASE + 4 * PAGE_SIZE;
 const USER_ADDRESS_LIMIT: u64 = 0x0000_8000_0000_0000;
 const USER_INPUT_TARGET: u64 = 1;
+const USER_FAULT_EXIT_STATUS_BASE: u64 = 0x100;
 
 #[repr(C, align(16))]
 struct KernelSyscallStack([u8; 16 * 1024]);
@@ -290,6 +291,13 @@ impl UserContext {
 }
 
 #[derive(Clone, Copy)]
+enum BootSelfTest {
+    CooperativeScheduler,
+    TimerPreemption,
+    UserFaultIsolation,
+}
+
+#[derive(Clone, Copy)]
 struct SpawnedProc {
     used: bool,
     pid: u64,
@@ -305,6 +313,8 @@ struct SpawnedProc {
     context_valid: bool,
     scheduler_test: bool,
     preemption_test: bool,
+    user_fault_test: bool,
+    fault_survivor_test: bool,
     wait_pid: u64,
     wait_status_ptr: u64,
     waited: bool,
@@ -327,6 +337,8 @@ impl SpawnedProc {
             context_valid: false,
             scheduler_test: false,
             preemption_test: false,
+            user_fault_test: false,
+            fault_survivor_test: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,
@@ -350,6 +362,9 @@ static SCHEDULER_TEST_FAILURES: AtomicU64 = AtomicU64::new(0);
 static PREEMPTION_TEST_SWITCHES: AtomicU64 = AtomicU64::new(0);
 static PREEMPTION_TEST_EXITS: AtomicU64 = AtomicU64::new(0);
 static PREEMPTION_TEST_FAILURES: AtomicU64 = AtomicU64::new(0);
+static USER_FAULT_TEST_HANDLED: AtomicU64 = AtomicU64::new(0);
+static USER_FAULT_TEST_EXITS: AtomicU64 = AtomicU64::new(0);
+static USER_FAULT_TEST_FAILURES: AtomicU64 = AtomicU64::new(0);
 
 #[used]
 #[unsafe(no_mangle)]
@@ -843,6 +858,24 @@ global_asm!(
     "4: jmp 4b",
     ".global preemption_test_end",
     "preemption_test_end:",
+    ".global user_fault_test_start",
+    "user_fault_test_start:",
+    "mov rax, 0x0000400000200000",
+    "mov byte ptr [rax], 0xaa",
+    "mov rdi, 1",
+    "xor rax, rax",
+    "syscall",
+    "5: jmp 5b",
+    ".global user_fault_test_end",
+    "user_fault_test_end:",
+    ".global fault_survivor_test_start",
+    "fault_survivor_test_start:",
+    "xor rdi, rdi",
+    "xor rax, rax",
+    "syscall",
+    "6: jmp 6b",
+    ".global fault_survivor_test_end",
+    "fault_survivor_test_end:",
 );
 
 unsafe extern "C" {
@@ -858,6 +891,10 @@ unsafe extern "C" {
     static scheduler_test_end: u8;
     static preemption_test_start: u8;
     static preemption_test_end: u8;
+    static user_fault_test_start: u8;
+    static user_fault_test_end: u8;
+    static fault_survivor_test_start: u8;
+    static fault_survivor_test_end: u8;
 }
 
 #[unsafe(no_mangle)]
@@ -940,7 +977,11 @@ extern "C" fn kmain() -> ! {
         RNG_STATE ^= read_tsc();
     }
 
-    interrupts::initialize(kernel_exception_report, scheduler_timer_preempt);
+    interrupts::initialize(
+        kernel_exception_report,
+        kernel_user_exception_report,
+        scheduler_timer_preempt,
+    );
     if !ps2::initialize() {
         draw_text(
             address,
@@ -959,7 +1000,7 @@ extern "C" fn kmain() -> ! {
     }
     input::set_foreground_target(Some(USER_INPUT_TARGET));
     interrupts::enable_keyboard_irq();
-    if !queue_scheduler_self_test(false) {
+    if !queue_boot_self_test(BootSelfTest::CooperativeScheduler) {
         draw_scheduler_test_status(false);
         halt();
     }
@@ -1023,6 +1064,8 @@ extern "C" fn kernel_run_loop() {
             let mut root_to_free = 0;
             let mut self_test_finished = false;
             let mut preemption_test_finished = false;
+            let mut user_fault_test_finished = false;
+            let mut fault_survivor_test_finished = false;
             unsafe {
                 let proc = &mut *core::ptr::addr_of_mut!(SPAWNED[slot]);
                 if proc.used && proc.pid == process.pid {
@@ -1081,6 +1124,14 @@ extern "C" fn kernel_run_loop() {
                         proc.preemption_test = false;
                         preemption_test_finished = true;
                     }
+                    if proc.user_fault_test && proc.exited {
+                        proc.user_fault_test = false;
+                        user_fault_test_finished = true;
+                    }
+                    if proc.fault_survivor_test && proc.exited {
+                        proc.fault_survivor_test = false;
+                        fault_survivor_test_finished = true;
+                    }
                 }
             }
             if !still_ready {
@@ -1120,7 +1171,7 @@ extern "C" fn kernel_run_loop() {
                     let passed = SCHEDULER_TEST_FAILURES.load(Ordering::Acquire) == 0
                         && SCHEDULER_TEST_SWITCHES.load(Ordering::Acquire) >= 4;
                     draw_scheduler_test_status(passed);
-                    if !queue_scheduler_self_test(true) {
+                    if !queue_boot_self_test(BootSelfTest::TimerPreemption) {
                         draw_preemption_test_status(false);
                     }
                 }
@@ -1144,6 +1195,33 @@ extern "C" fn kernel_run_loop() {
                     let passed = PREEMPTION_TEST_FAILURES.load(Ordering::Acquire) == 0
                         && PREEMPTION_TEST_SWITCHES.load(Ordering::Acquire) >= 2;
                     draw_preemption_test_status(passed);
+                    if !queue_boot_self_test(BootSelfTest::UserFaultIsolation) {
+                        draw_user_fault_test_status(false);
+                    }
+                }
+            }
+            if user_fault_test_finished || fault_survivor_test_finished {
+                if (user_fault_test_finished
+                    && exit_code != USER_FAULT_EXIT_STATUS_BASE + 14)
+                    || (fault_survivor_test_finished && exit_code != 0)
+                {
+                    USER_FAULT_TEST_FAILURES.fetch_add(1, Ordering::Relaxed);
+                }
+                lock_kernel();
+                unsafe {
+                    let proc = &mut *core::ptr::addr_of_mut!(SPAWNED[slot]);
+                    if proc.used && proc.pid == process.pid {
+                        *proc = SpawnedProc::empty();
+                        PROC_NAMES[slot] = [0; MAX_PROC_NAME];
+                        PROC_NAME_LENS[slot] = 0;
+                    }
+                }
+                unlock_kernel();
+                let completed = USER_FAULT_TEST_EXITS.fetch_add(1, Ordering::AcqRel) + 1;
+                if completed == 2 {
+                    let passed = USER_FAULT_TEST_FAILURES.load(Ordering::Acquire) == 0
+                        && USER_FAULT_TEST_HANDLED.load(Ordering::Acquire) == 1;
+                    draw_user_fault_test_status(passed);
                 }
             }
         } else {
@@ -1227,6 +1305,92 @@ fn draw_preemption_test_status(passed: bool) {
         green,
         0x40,
     );
+}
+
+fn draw_user_fault_test_status(passed: bool) {
+    let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
+    if console.is_null() {
+        return;
+    }
+    let console = unsafe { &*console };
+    let (text, red, green) = if passed {
+        ("M5 user fault isolation: PASS", 0x40, 0xFF)
+    } else {
+        ("M5 user fault isolation: FAIL", 0xFF, 0x40)
+    };
+    debug_write(text);
+    debug_write("\n");
+    draw_text(
+        console.address,
+        console.width,
+        console.height,
+        console.pitch,
+        console.pixel_format,
+        Console::LEFT,
+        104,
+        text,
+        red,
+        green,
+        0x40,
+    );
+}
+
+extern "C" fn kernel_user_exception_report(
+    vector: u64,
+    error: u64,
+    rip: u64,
+    cs: u64,
+    _rflags: u64,
+    cr2: u64,
+) -> bool {
+    if cs & 3 != 3 || matches!(vector, 2 | 8 | 18 | 255) {
+        return false;
+    }
+
+    let pid = CURRENT_PID.load(Ordering::Acquire);
+    if pid == 0 {
+        return false;
+    }
+
+    let exit_status = USER_FAULT_EXIT_STATUS_BASE.saturating_add(vector);
+    let mut process_found = false;
+    lock_kernel();
+    unsafe {
+        for index in 0..MAX_SPAWNED {
+            let process = &mut *core::ptr::addr_of_mut!(SPAWNED[index]);
+            if process.used && process.pid == pid && !process.exited {
+                process.exited = true;
+                process.exit_code = exit_status;
+                process.ready = false;
+                process.blocked = false;
+                if process.user_fault_test {
+                    USER_FAULT_TEST_HANDLED.fetch_add(1, Ordering::Relaxed);
+                }
+                process_found = true;
+                break;
+            }
+        }
+    }
+    unlock_kernel();
+    if !process_found {
+        return false;
+    }
+
+    EXIT_STATUS.store(exit_status, Ordering::Relaxed);
+    EXITED.store(1, Ordering::Relaxed);
+    CURRENT_PID.store(0, Ordering::Release);
+    debug_write("ALPHAOS USER PROCESS FAULT pid=");
+    debug_write_hex(pid);
+    debug_write(" vector=");
+    debug_write_hex(vector);
+    debug_write(" error=");
+    debug_write_hex(error);
+    debug_write(" rip=");
+    debug_write_hex(rip);
+    debug_write(" cr2=");
+    debug_write_hex(cr2);
+    debug_write("\n");
+    true
 }
 
 extern "C" fn kernel_exception_report(
@@ -2110,20 +2274,6 @@ fn load_user_elf_into(root: u64, image: &[u8], plan: elf::LoadPlan) -> Result<u6
     Ok(plan.entry)
 }
 
-fn create_scheduler_test_address_space() -> Result<u64, u64> {
-    create_test_address_space(
-        core::ptr::addr_of!(scheduler_test_start),
-        core::ptr::addr_of!(scheduler_test_end),
-    )
-}
-
-fn create_preemption_test_address_space() -> Result<u64, u64> {
-    create_test_address_space(
-        core::ptr::addr_of!(preemption_test_start),
-        core::ptr::addr_of!(preemption_test_end),
-    )
-}
-
 fn create_test_address_space(
     code_start: *const u8,
     code_end: *const u8,
@@ -2172,17 +2322,38 @@ fn create_test_address_space(
     }
 }
 
-fn queue_scheduler_self_test(preemption_test: bool) -> bool {
-    let create_address_space = if preemption_test {
-        create_preemption_test_address_space
-    } else {
-        create_scheduler_test_address_space
+fn queue_boot_self_test(kind: BootSelfTest) -> bool {
+    let code_ranges = match kind {
+        BootSelfTest::CooperativeScheduler => {
+            let range = (
+                core::ptr::addr_of!(scheduler_test_start),
+                core::ptr::addr_of!(scheduler_test_end),
+            );
+            [range, range]
+        }
+        BootSelfTest::TimerPreemption => {
+            let range = (
+                core::ptr::addr_of!(preemption_test_start),
+                core::ptr::addr_of!(preemption_test_end),
+            );
+            [range, range]
+        }
+        BootSelfTest::UserFaultIsolation => [
+            (
+                core::ptr::addr_of!(user_fault_test_start),
+                core::ptr::addr_of!(user_fault_test_end),
+            ),
+            (
+                core::ptr::addr_of!(fault_survivor_test_start),
+                core::ptr::addr_of!(fault_survivor_test_end),
+            ),
+        ],
     };
-    let root_a = match create_address_space() {
+    let root_a = match create_test_address_space(code_ranges[0].0, code_ranges[0].1) {
         Ok(root) => root,
         Err(_) => return false,
     };
-    let root_b = match create_address_space() {
+    let root_b = match create_test_address_space(code_ranges[1].0, code_ranges[1].1) {
         Ok(root) => root,
         Err(_) => {
             return unsafe { free_user_address_space(root_a) };
@@ -2211,10 +2382,10 @@ fn queue_scheduler_self_test(preemption_test: bool) -> bool {
     }
 
     let roots = [root_a, root_b];
-    let names: [&[u8]; 2] = if preemption_test {
-        [b"m4-preempt-a", b"m4-preempt-b"]
-    } else {
-        [b"m3-yield-a", b"m3-yield-b"]
+    let names: [&[u8]; 2] = match kind {
+        BootSelfTest::CooperativeScheduler => [b"m3-yield-a", b"m3-yield-b"],
+        BootSelfTest::TimerPreemption => [b"m4-preempt-a", b"m4-preempt-b"],
+        BootSelfTest::UserFaultIsolation => [b"m5-fault", b"m5-survivor"],
     };
     unsafe {
         for index in 0..free_slots.len() {
@@ -2233,8 +2404,12 @@ fn queue_scheduler_self_test(preemption_test: bool) -> bool {
                 heap_next: USER_STACK_TOP,
                 context: UserContext::empty(),
                 context_valid: false,
-                scheduler_test: !preemption_test,
-                preemption_test,
+                scheduler_test: matches!(kind, BootSelfTest::CooperativeScheduler),
+                preemption_test: matches!(kind, BootSelfTest::TimerPreemption),
+                user_fault_test: matches!(kind, BootSelfTest::UserFaultIsolation)
+                    && index == 0,
+                fault_survivor_test: matches!(kind, BootSelfTest::UserFaultIsolation)
+                    && index == 1,
                 wait_pid: 0,
                 wait_status_ptr: 0,
                 waited: false,
@@ -2243,15 +2418,26 @@ fn queue_scheduler_self_test(preemption_test: bool) -> bool {
             PROC_NAMES[slot][..names[index].len()].copy_from_slice(names[index]);
             PROC_NAME_LENS[slot] = names[index].len();
         }
+        core::ptr::addr_of_mut!(SCHEDULER_CURSOR).write_volatile(
+            (free_slots[0] + MAX_SPAWNED - 1) % MAX_SPAWNED,
+        );
     }
-    if preemption_test {
-        PREEMPTION_TEST_SWITCHES.store(0, Ordering::Relaxed);
-        PREEMPTION_TEST_EXITS.store(0, Ordering::Relaxed);
-        PREEMPTION_TEST_FAILURES.store(0, Ordering::Relaxed);
-    } else {
-        SCHEDULER_TEST_SWITCHES.store(0, Ordering::Relaxed);
-        SCHEDULER_TEST_EXITS.store(0, Ordering::Relaxed);
-        SCHEDULER_TEST_FAILURES.store(0, Ordering::Relaxed);
+    match kind {
+        BootSelfTest::CooperativeScheduler => {
+            SCHEDULER_TEST_SWITCHES.store(0, Ordering::Relaxed);
+            SCHEDULER_TEST_EXITS.store(0, Ordering::Relaxed);
+            SCHEDULER_TEST_FAILURES.store(0, Ordering::Relaxed);
+        }
+        BootSelfTest::TimerPreemption => {
+            PREEMPTION_TEST_SWITCHES.store(0, Ordering::Relaxed);
+            PREEMPTION_TEST_EXITS.store(0, Ordering::Relaxed);
+            PREEMPTION_TEST_FAILURES.store(0, Ordering::Relaxed);
+        }
+        BootSelfTest::UserFaultIsolation => {
+            USER_FAULT_TEST_HANDLED.store(0, Ordering::Relaxed);
+            USER_FAULT_TEST_EXITS.store(0, Ordering::Relaxed);
+            USER_FAULT_TEST_FAILURES.store(0, Ordering::Relaxed);
+        }
     }
     unlock_kernel();
     true
@@ -3029,6 +3215,8 @@ fn syscall_exec(path_ptr: u64, path_len: u64, _argv_ptr: u64, _flags: u64) -> sy
             context_valid: false,
             scheduler_test: false,
             preemption_test: false,
+            user_fault_test: false,
+            fault_survivor_test: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,
@@ -6893,6 +7081,8 @@ fn sys_spawn(path_ptr: u64, path_len: u64, _argv_ptr: u64, _flags: u64) -> sysca
             context_valid: false,
             scheduler_test: false,
             preemption_test: false,
+            user_fault_test: false,
+            fault_survivor_test: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,

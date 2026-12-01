@@ -21,9 +21,9 @@ without losing the existing QEMU-testable shell.
   timer-driven process preemption.
 - **Runtime status**: M0 is boot-verified in QEMU: Limine loads the static
   freestanding ELF and the kernel reaches its framebuffer console. QEMU
-  self-tests verify M3 private mappings/cooperative switching and M4
-  preemptive ring-3 switching; init, interactive userspace, and a stable OS are
-  still outstanding.
+  self-tests verify M3 private mappings/cooperative switching, M4 preemptive
+  ring-3 switching, and M5 user-fault isolation; init, interactive userspace,
+  and a stable OS are still outstanding.
 
 ## Freestanding syscall ABI
 
@@ -100,8 +100,8 @@ a register across two yields, and exit. QEMU reports
 `M3 scheduler yield/restore: PASS` only after both tasks complete successfully.
 The scheduler is cooperative: a process must yield, exit, or block before
 another process runs in the M3 implementation. Timer preemption is added in
-M4 below. User-fault isolation, an init process, and a userspace launcher
-remain unfinished.
+M4 below. User-fault isolation is added in M5 below; an init process and a
+userspace launcher remain unfinished.
 
 ## M4 timer-driven process preemption (complete)
 
@@ -117,8 +117,25 @@ implemented yet.
 The QEMU boot self-test runs two user tasks that spin without yielding, verify
 their register state after timer-driven switches, and exit. It reports
 `M4 timer preemption: PASS` only after observing multiple preemptions and both
-tasks completing successfully. This milestone does not add kernel threads,
-fault isolation, an init process, or a userspace launcher.
+tasks completing successfully. This milestone does not add kernel threads, an
+init process, or a userspace launcher.
+
+## M5 user-fault isolation (complete)
+
+Exceptions raised from ring-3 processes are isolated to the faulting process:
+the kernel records an exit status of `0x100 + vector`, marks that process
+exited, and resumes the kernel run loop so it can clean up the address space
+and schedule another process. NMI, double fault, machine check, unexpected
+interrupts, and exceptions without a recognized current user process remain
+fatal. Fault reporting includes the process ID, vector, error code, instruction
+pointer, and CR2.
+
+The QEMU boot self-test triggers a page fault in one user process, verifies its
+fault exit status, and then verifies a sibling process can exit successfully.
+It reports `M5 user fault isolation: PASS` only when both outcomes are
+successful and exactly one user fault was handled. Kernel threads, FPU/SIMD
+state management, SMP scheduling, an init process, and a userspace launcher
+remain unfinished.
 
 Run the focused ELF validation tests from the repository root:
 

@@ -12,6 +12,7 @@ const PIT_INPUT_HZ: u32 = 1_193_182;
 const PIT_FREQUENCY_HZ: u32 = 100;
 
 pub type ExceptionReporter = extern "C" fn(u64, u64, u64, u64, u64, u64) -> !;
+pub type UserExceptionHandler = extern "C" fn(u64, u64, u64, u64, u64, u64) -> bool;
 pub type TimerPreemptionHandler = extern "C" fn(*const TimerInterruptFrame) -> bool;
 
 #[derive(Clone, Copy)]
@@ -124,6 +125,7 @@ static mut IDT: [IdtEntry; IDT_ENTRIES] = [IdtEntry::MISSING; IDT_ENTRIES];
 static mut INTERRUPT_STACK: InterruptStack = InterruptStack([0; INTERRUPT_STACK_SIZE]);
 static mut DOUBLE_FAULT_STACK: DoubleFaultStack = DoubleFaultStack([0; DOUBLE_FAULT_STACK_SIZE]);
 static mut EXCEPTION_REPORTER: Option<ExceptionReporter> = None;
+static mut USER_EXCEPTION_HANDLER: Option<UserExceptionHandler> = None;
 static mut TIMER_PREEMPTION_HANDLER: Option<TimerPreemptionHandler> = None;
 static TIMER_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 static KEYBOARD_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -235,10 +237,7 @@ global_asm!(
     "mov r8, qword ptr [rbx + 152]",
     "mov r9, cr2",
     "call exception_dispatch",
-    "mov rsp, rbx",
-    "RESTORE_REGISTERS",
-    "add rsp, 16",
-    "iretq",
+    "jmp kernel_exit_resume",
     ".global unexpected_interrupt_stub",
     "unexpected_interrupt_stub:",
     "push 0",
@@ -292,11 +291,14 @@ unsafe extern "C" {
 
 pub fn initialize(
     exception_reporter: ExceptionReporter,
+    user_exception_handler: UserExceptionHandler,
     timer_preemption_handler: TimerPreemptionHandler,
 ) {
     unsafe {
         asm!("cli", options(nomem, nostack));
         core::ptr::addr_of_mut!(EXCEPTION_REPORTER).write_volatile(Some(exception_reporter));
+        core::ptr::addr_of_mut!(USER_EXCEPTION_HANDLER)
+            .write_volatile(Some(user_exception_handler));
         core::ptr::addr_of_mut!(TIMER_PREEMPTION_HANDLER)
             .write_volatile(Some(timer_preemption_handler));
     }
@@ -466,7 +468,14 @@ extern "C" fn exception_dispatch(
     cs: u64,
     rflags: u64,
     cr2: u64,
-) -> ! {
+) {
+    if cs & 3 == 3 {
+        let handler = unsafe { core::ptr::addr_of!(USER_EXCEPTION_HANDLER).read_volatile() };
+        if handler.is_some_and(|handler| handler(vector, error, rip, cs, rflags, cr2)) {
+            return;
+        }
+    }
+
     unsafe {
         let reporter = core::ptr::addr_of!(EXCEPTION_REPORTER).read_volatile();
         if let Some(reporter) = reporter {
