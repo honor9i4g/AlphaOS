@@ -100,6 +100,8 @@ const MAX_FS_FILES: usize = 16;
 const MAX_FILE_SIZE: usize = 1024;
 const MAX_OPEN_FILES: usize = 16;
 const MAX_SPAWNED: usize = 8;
+const MAX_KERNEL_THREADS: usize = 4;
+const KERNEL_THREAD_STACK_SIZE: usize = 16 * 1024;
 const MAX_HEAP_BLOCKS: usize = 32;
 
 #[derive(Clone, Copy)]
@@ -348,11 +350,41 @@ impl SpawnedProc {
     }
 }
 
+#[derive(Clone, Copy)]
+struct KernelThread {
+    used: bool,
+    ready: bool,
+    exited: bool,
+    saved_rsp: u64,
+    entry: Option<extern "C" fn()>,
+}
+
+impl KernelThread {
+    const fn empty() -> Self {
+        Self {
+            used: false,
+            ready: false,
+            exited: false,
+            saved_rsp: 0,
+            entry: None,
+        }
+    }
+}
+
+#[repr(C, align(16))]
+struct KernelThreadStack([u8; KERNEL_THREAD_STACK_SIZE]);
+
 static mut FS_FILES: [FsFile; MAX_FS_FILES] = [FsFile::empty(); MAX_FS_FILES];
 static mut FS_INIT: bool = false;
 static mut OPEN_FILES: [OpenFile; MAX_OPEN_FILES] = [OpenFile::empty(); MAX_OPEN_FILES];
 static mut HEAP_BLOCKS: [HeapBlock; MAX_HEAP_BLOCKS] = [HeapBlock::empty(); MAX_HEAP_BLOCKS];
 static mut SPAWNED: [SpawnedProc; MAX_SPAWNED] = [SpawnedProc::empty(); MAX_SPAWNED];
+static mut KERNEL_THREADS: [KernelThread; MAX_KERNEL_THREADS] =
+    [KernelThread::empty(); MAX_KERNEL_THREADS];
+static mut KERNEL_THREAD_STACKS: [KernelThreadStack; MAX_KERNEL_THREADS] =
+    [const { KernelThreadStack([0; KERNEL_THREAD_STACK_SIZE]) }; MAX_KERNEL_THREADS];
+static mut KERNEL_THREAD_CURRENT: usize = usize::MAX;
+static mut KERNEL_THREAD_SCHEDULER_RSP: u64 = 0;
 static mut SCHEDULER_CURSOR: usize = MAX_SPAWNED - 1;
 static NEXT_SPAWN_PID: AtomicU64 = AtomicU64::new(2);
 static CURRENT_PID: AtomicU64 = AtomicU64::new(0);
@@ -367,6 +399,8 @@ static PREEMPTION_TEST_FAILURES: AtomicU64 = AtomicU64::new(0);
 static USER_FAULT_TEST_HANDLED: AtomicU64 = AtomicU64::new(0);
 static USER_FAULT_TEST_EXITS: AtomicU64 = AtomicU64::new(0);
 static USER_FAULT_TEST_FAILURES: AtomicU64 = AtomicU64::new(0);
+static KERNEL_THREAD_TEST_A: AtomicU64 = AtomicU64::new(0);
+static KERNEL_THREAD_TEST_B: AtomicU64 = AtomicU64::new(0);
 
 #[used]
 #[unsafe(no_mangle)]
@@ -872,6 +906,36 @@ global_asm!(
     "user_fault_test_end:",
     ".global init_launcher_start",
     "init_launcher_start:",
+    "mov r14, 8",
+    "xor r15, r15",
+    ".Linit_reap_loop:",
+    "lea rdi, [rip + init_launcher_exit_path]",
+    "mov esi, 15",
+    "xor edx, edx",
+    "xor ecx, ecx",
+    "mov eax, 17",
+    "syscall",
+    "test rdx, rdx",
+    "jnz 7f",
+    "test rax, rax",
+    "jz 7f",
+    "cmp rax, r15",
+    "je 7f",
+    "mov r13, rax",
+    "mov rdi, r13",
+    "mov rsi, 0x0000400001003ff8",
+    "xor edx, edx",
+    "mov eax, 18",
+    "syscall",
+    "test rdx, rdx",
+    "jnz 7f",
+    "cmp rax, r13",
+    "jne 7f",
+    "cmp qword ptr [rsi], 7",
+    "jne 7f",
+    "mov r15, r13",
+    "dec r14",
+    "jnz .Linit_reap_loop",
     "lea rdi, [rip + init_launcher_program_path]",
     "mov esi, 10",
     "xor edx, edx",
@@ -883,6 +947,8 @@ global_asm!(
     "test rax, rax",
     "jz 7f",
     "mov r12, rax",
+    "cmp r12, r15",
+    "je 7f",
     "mov rdi, r12",
     "mov rsi, 0x0000400001003ff8",
     "xor edx, edx",
@@ -901,6 +967,7 @@ global_asm!(
     "xor eax, eax",
     "syscall",
     "8: jmp 8b",
+    "init_launcher_exit_path: .ascii \"/bin/exit-seven\"",
     "init_launcher_program_path: .ascii \"/bin/hello\"",
     "init_launcher_program_path_end:",
     ".global init_launcher_end",
@@ -925,6 +992,14 @@ global_asm!(
     ".byte 10",
     ".global launcher_demo_end",
     "launcher_demo_end:",
+    ".global launcher_exit_seven_start",
+    "launcher_exit_seven_start:",
+    "mov edi, 7",
+    "xor eax, eax",
+    "syscall",
+    "11: jmp 11b",
+    ".global launcher_exit_seven_end",
+    "launcher_exit_seven_end:",
     ".global fault_survivor_test_start",
     "fault_survivor_test_start:",
     "xor rdi, rdi",
@@ -933,6 +1008,24 @@ global_asm!(
     "6: jmp 6b",
     ".global fault_survivor_test_end",
     "fault_survivor_test_end:",
+    ".section .text,\"ax\"",
+    ".global kernel_thread_context_switch",
+    "kernel_thread_context_switch:",
+    "push rbx",
+    "push rbp",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "mov qword ptr [rsi], rsp",
+    "mov rsp, rdi",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbp",
+    "pop rbx",
+    "ret",
 );
 
 unsafe extern "C" {
@@ -940,6 +1033,7 @@ unsafe extern "C" {
     fn run_user_with_resume(instruction_pointer: u64, stack_pointer: u64, address_space_root: u64);
     fn resume_user_with_context(context: *const UserContext, address_space_root: u64);
     fn kernel_exit_resume() -> !;
+    fn kernel_thread_context_switch(next_rsp: u64, old_rsp: *mut u64);
     fn start_kernel_on_resume_stack() -> !;
     fn syscall_entry();
     static user_test_start: u8;
@@ -954,6 +1048,8 @@ unsafe extern "C" {
     static init_launcher_end: u8;
     static launcher_demo_start: u8;
     static launcher_demo_end: u8;
+    static launcher_exit_seven_start: u8;
+    static launcher_exit_seven_end: u8;
     static fault_survivor_test_start: u8;
     static fault_survivor_test_end: u8;
 }
@@ -1305,6 +1401,8 @@ extern "C" fn kernel_run_loop() {
                 }
                 unlock_kernel();
                 draw_init_launcher_status(exit_code == 0);
+                draw_process_lifecycle_status(exit_code == 0);
+                draw_kernel_thread_status(run_kernel_thread_self_test());
             }
         } else {
             interrupts::wait_for_interrupt();
@@ -1438,6 +1536,62 @@ fn draw_init_launcher_status(passed: bool) {
         console.pixel_format,
         Console::LEFT,
         120,
+        text,
+        red,
+        green,
+        0x40,
+    );
+}
+
+fn draw_process_lifecycle_status(passed: bool) {
+    let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
+    if console.is_null() {
+        return;
+    }
+    let console = unsafe { &*console };
+    let (text, red, green) = if passed {
+        ("M7 process lifecycle: PASS", 0x40, 0xFF)
+    } else {
+        ("M7 process lifecycle: FAIL", 0xFF, 0x40)
+    };
+    debug_write(text);
+    debug_write("\n");
+    draw_text(
+        console.address,
+        console.width,
+        console.height,
+        console.pitch,
+        console.pixel_format,
+        Console::LEFT,
+        136,
+        text,
+        red,
+        green,
+        0x40,
+    );
+}
+
+fn draw_kernel_thread_status(passed: bool) {
+    let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
+    if console.is_null() {
+        return;
+    }
+    let console = unsafe { &*console };
+    let (text, red, green) = if passed {
+        ("M7 kernel threads: PASS", 0x40, 0xFF)
+    } else {
+        ("M7 kernel threads: FAIL", 0xFF, 0x40)
+    };
+    debug_write(text);
+    debug_write("\n");
+    draw_text(
+        console.address,
+        console.width,
+        console.height,
+        console.pitch,
+        console.pixel_format,
+        Console::LEFT,
+        152,
         text,
         red,
         green,
@@ -2602,6 +2756,163 @@ fn queue_init_process() -> bool {
     }
     unlock_kernel();
     true
+}
+
+fn run_kernel_thread_self_test() -> bool {
+    KERNEL_THREAD_TEST_A.store(0, Ordering::Relaxed);
+    KERNEL_THREAD_TEST_B.store(0, Ordering::Relaxed);
+    unsafe {
+        KERNEL_THREADS = [KernelThread::empty(); MAX_KERNEL_THREADS];
+        KERNEL_THREAD_CURRENT = usize::MAX;
+        KERNEL_THREAD_SCHEDULER_RSP = 0;
+    }
+
+    if !create_kernel_thread(kernel_thread_test_a)
+        || !create_kernel_thread(kernel_thread_test_b)
+    {
+        unsafe {
+            KERNEL_THREADS = [KernelThread::empty(); MAX_KERNEL_THREADS];
+        }
+        return false;
+    }
+
+    let mut cursor = MAX_KERNEL_THREADS - 1;
+    let mut switches = 0;
+    while switches < 32 {
+        let mut finished = true;
+        let mut next = None;
+        unsafe {
+            for index in 0..MAX_KERNEL_THREADS {
+                let thread = KERNEL_THREADS[index];
+                if thread.used && !thread.exited {
+                    finished = false;
+                }
+            }
+            for offset in 1..=MAX_KERNEL_THREADS {
+                let index = (cursor + offset) % MAX_KERNEL_THREADS;
+                if KERNEL_THREADS[index].used && KERNEL_THREADS[index].ready {
+                    next = Some(index);
+                    break;
+                }
+            }
+        }
+        if finished {
+            break;
+        }
+        let Some(index) = next else {
+            break;
+        };
+
+        cursor = index;
+        let next_rsp = unsafe {
+            KERNEL_THREAD_CURRENT = index;
+            KERNEL_THREADS[index].ready = false;
+            KERNEL_THREADS[index].saved_rsp
+        };
+        unsafe {
+            kernel_thread_context_switch(
+                next_rsp,
+                core::ptr::addr_of_mut!(KERNEL_THREAD_SCHEDULER_RSP),
+            );
+        }
+        switches += 1;
+    }
+
+    let mut finished = true;
+    unsafe {
+        for index in 0..MAX_KERNEL_THREADS {
+            let thread = KERNEL_THREADS[index];
+            if thread.used && !thread.exited {
+                finished = false;
+            }
+        }
+        KERNEL_THREADS = [KernelThread::empty(); MAX_KERNEL_THREADS];
+        KERNEL_THREAD_CURRENT = usize::MAX;
+        KERNEL_THREAD_SCHEDULER_RSP = 0;
+    }
+    finished
+        && switches >= 6
+        && KERNEL_THREAD_TEST_A.load(Ordering::Acquire) == 3
+        && KERNEL_THREAD_TEST_B.load(Ordering::Acquire) == 3
+}
+
+fn create_kernel_thread(entry: extern "C" fn()) -> bool {
+    unsafe {
+        let Some(index) = (0..MAX_KERNEL_THREADS).find(|&index| !KERNEL_THREADS[index].used)
+        else {
+            return false;
+        };
+        let stack_start = core::ptr::addr_of_mut!(KERNEL_THREAD_STACKS[index].0).cast::<u8>();
+        let stack_top = stack_start.add(KERNEL_THREAD_STACK_SIZE) as usize;
+        let initial_rsp = (stack_top - 64) as *mut u64;
+        for register in 0..6 {
+            initial_rsp.add(register).write(0);
+        }
+        initial_rsp.add(6).write(kernel_thread_bootstrap as usize as u64);
+        KERNEL_THREADS[index] = KernelThread {
+            used: true,
+            ready: true,
+            exited: false,
+            saved_rsp: initial_rsp as u64,
+            entry: Some(entry),
+        };
+    }
+    true
+}
+
+extern "C" fn kernel_thread_bootstrap() -> ! {
+    let index = unsafe { KERNEL_THREAD_CURRENT };
+    if index >= MAX_KERNEL_THREADS {
+        halt();
+    }
+    let entry = unsafe { KERNEL_THREADS[index].entry };
+    let Some(entry) = entry else {
+        halt();
+    };
+    entry();
+    unsafe {
+        KERNEL_THREADS[index].ready = false;
+        KERNEL_THREADS[index].exited = true;
+    }
+    kernel_thread_yield();
+    halt()
+}
+
+fn kernel_thread_yield() {
+    let index = unsafe { KERNEL_THREAD_CURRENT };
+    if index >= MAX_KERNEL_THREADS {
+        halt();
+    }
+    let (scheduler_rsp, saved_rsp) = unsafe {
+        let thread = core::ptr::addr_of_mut!(KERNEL_THREADS[index]);
+        if !(*thread).exited {
+            (*thread).ready = true;
+        }
+        (
+            KERNEL_THREAD_SCHEDULER_RSP,
+            core::ptr::addr_of_mut!((*thread).saved_rsp),
+        )
+    };
+    if scheduler_rsp == 0 {
+        halt();
+    }
+    unsafe {
+        kernel_thread_context_switch(scheduler_rsp, saved_rsp);
+    }
+}
+
+extern "C" fn kernel_thread_test_a() {
+    for _ in 0..3 {
+        KERNEL_THREAD_TEST_A.fetch_add(1, Ordering::Relaxed);
+        kernel_thread_yield();
+    }
+}
+
+extern "C" fn kernel_thread_test_b() {
+    for _ in 0..3 {
+        KERNEL_THREAD_TEST_B.fetch_add(1, Ordering::Relaxed);
+        kernel_thread_yield();
+    }
 }
 
 fn try_exec_user_program(path: &[u8]) -> Result<(u64, u64), u64> {
@@ -6736,6 +7047,23 @@ fn init_fs() {
             return;
         };
         FS_FILES[demo_index].size = demo_size;
+
+        let Some(exit_index) = fs_create(b"/bin/exit-seven", false) else {
+            return;
+        };
+        let exit_code = core::slice::from_raw_parts(
+            core::ptr::addr_of!(launcher_exit_seven_start),
+            core::ptr::addr_of!(launcher_exit_seven_end) as usize
+                - core::ptr::addr_of!(launcher_exit_seven_start) as usize,
+        );
+        let Some(exit_size) = elf::build_embedded_executable(
+            &mut FS_FILES[exit_index].data,
+            exit_code,
+            USER_CODE_BASE,
+        ) else {
+            return;
+        };
+        FS_FILES[exit_index].size = exit_size;
         FS_INIT = true;
     }
 }

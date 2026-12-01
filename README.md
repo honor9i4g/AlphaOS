@@ -12,19 +12,21 @@ without losing the existing QEMU-testable shell.
 - **Freestanding kernel path**: Limine-bootable prototype with syscall ABI,
   ring-3/syscall entry, RAMFS, input/framebuffer console, ELF64 loader, and
   M1 app-execution foundations (spawn/exec/wait/exit-to-kernel resume path),
-  plus the M6 boot init and userspace launcher.
+  the M6 boot init and userspace launcher, and M7 cooperative kernel-thread
+  foundations.
 - **Not yet a full app-capable OS**: running Paint/Calculator-style or
-  third-party apps smoothly still requires major layers: kernel threads,
-  per-process FPU/SIMD state, SMP scheduling, userspace libc/SDK/toolchain,
-  persistent filesystem/storage drivers, richer device/input/graphics drivers,
-  windowing/compositor/UI toolkit, IPC/services, packaging, and security
-  hardening. M3 provides private process address spaces and M4 adds
-  timer-driven process preemption.
+  third-party apps smoothly still requires major layers: preemptive and
+  user-managed threads, per-process FPU/SIMD state, SMP scheduling, userspace
+  libc/SDK/toolchain, persistent filesystem/storage drivers, richer
+  device/input/graphics drivers, windowing/compositor/UI toolkit, IPC/services,
+  packaging, and security hardening. M3 provides private process address spaces
+  and M4 adds timer-driven process preemption.
 - **Runtime status**: M0 is boot-verified in QEMU: Limine loads the static
   freestanding ELF and the kernel reaches its framebuffer console. QEMU
   self-tests verify M3 private mappings/cooperative switching, M4 preemptive
-  ring-3 switching, M5 user-fault isolation, and M6 init launching a userspace
-  ELF; an interactive shell and a stable OS are still outstanding.
+  ring-3 switching, M5 user-fault isolation, M6 init launching a userspace ELF,
+  and M7 process lifecycle plus cooperative kernel-thread switching; an
+  interactive shell and a stable OS are still outstanding.
 
 ## Freestanding syscall ABI
 
@@ -134,9 +136,10 @@ pointer, and CR2.
 The QEMU boot self-test triggers a page fault in one user process, verifies its
 fault exit status, and then verifies a sibling process can exit successfully.
 It reports `M5 user fault isolation: PASS` only when both outcomes are
-successful and exactly one user fault was handled. Kernel threads, FPU/SIMD
-state management, SMP scheduling, and an interactive userspace launcher
-remain unfinished.
+successful and exactly one user fault was handled. Cooperative kernel-thread
+foundations are added in M7; preemptive thread scheduling, FPU/SIMD state
+management, SMP scheduling, and an interactive userspace launcher remain
+unfinished.
 
 ## M6 init process and userspace launcher (complete)
 
@@ -150,6 +153,23 @@ after init and the launched child complete successfully.
 This is a minimal boot-time launcher, not an interactive shell or a general
 userspace distribution. Loading external programs, libc/SDK support, and a
 persistent filesystem remain future work.
+
+## M7 process lifecycle and cooperative kernel threads (complete)
+
+The init test launches eight short-lived children that each exit with status 7,
+waits for and validates every child status and PID, then launches `/bin/hello`.
+This verifies nonzero exit-status propagation, child reaping, and continued
+spawning without exhausting the fixed process table.
+
+The kernel also has a small internal cooperative kernel-thread foundation:
+threads receive dedicated stacks, preserve callee-saved registers across
+context switches, and yield back to a scheduler loop. Two test workers each
+yield repeatedly and complete. QEMU reports `M7 process lifecycle: PASS` and
+`M7 kernel threads: PASS` after these checks succeed.
+
+Kernel threads are currently cooperative and internal to the kernel; there is
+no user-facing thread API, timer preemption for kernel threads, FPU/SIMD context
+management, or SMP scheduling.
 
 Run the focused ELF validation tests from the repository root:
 
