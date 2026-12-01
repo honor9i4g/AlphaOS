@@ -250,6 +250,8 @@ struct UserContext {
     r14: u64,
     r15: u64,
     rsp: u64,
+    rip: u64,
+    rflags: u64,
 }
 
 impl UserContext {
@@ -271,12 +273,19 @@ impl UserContext {
             r14: 0,
             r15: 0,
             rsp: 0,
+            rip: 0,
+            rflags: 0,
         }
     }
 
     fn set_syscall_result(&mut self, value: u64, error: u64) {
         self.rax = value;
         self.rdx = error;
+    }
+
+    fn set_syscall_resume_state(&mut self) {
+        self.rip = self.rcx;
+        self.rflags = self.r11;
     }
 }
 
@@ -295,6 +304,7 @@ struct SpawnedProc {
     context: UserContext,
     context_valid: bool,
     scheduler_test: bool,
+    preemption_test: bool,
     wait_pid: u64,
     wait_status_ptr: u64,
     waited: bool,
@@ -316,6 +326,7 @@ impl SpawnedProc {
             context: UserContext::empty(),
             context_valid: false,
             scheduler_test: false,
+            preemption_test: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,
@@ -336,6 +347,9 @@ static EXITED: AtomicU8 = AtomicU8::new(0);
 static SCHEDULER_TEST_SWITCHES: AtomicU64 = AtomicU64::new(0);
 static SCHEDULER_TEST_EXITS: AtomicU64 = AtomicU64::new(0);
 static SCHEDULER_TEST_FAILURES: AtomicU64 = AtomicU64::new(0);
+static PREEMPTION_TEST_SWITCHES: AtomicU64 = AtomicU64::new(0);
+static PREEMPTION_TEST_EXITS: AtomicU64 = AtomicU64::new(0);
+static PREEMPTION_TEST_FAILURES: AtomicU64 = AtomicU64::new(0);
 
 #[used]
 #[unsafe(no_mangle)]
@@ -541,9 +555,9 @@ global_asm!(
     "mov rbx, rdi",
     "push 0x1b",
     "push qword ptr [rbx + 120]",
-    "push qword ptr [rbx + 80]",
+    "push qword ptr [rbx + 136]",
     "push 0x23",
-    "push qword ptr [rbx + 16]",
+    "push qword ptr [rbx + 128]",
     "mov ax, 0x1b",
     "mov ds, ax",
     "mov es, ax",
@@ -807,6 +821,28 @@ global_asm!(
     "6: jmp 6b",
     ".global scheduler_test_end",
     "scheduler_test_end:",
+    ".global preemption_test_start",
+    "preemption_test_start:",
+    "mov r12, 0x13572468",
+    "mov r13, 0x24681357",
+    "mov r11, 0x35792468",
+    "mov rcx, 0x05f5e100",
+    "1: dec rcx",
+    "jnz 1b",
+    "cmp r12, 0x13572468",
+    "jne 2f",
+    "cmp r13, 0x24681357",
+    "jne 2f",
+    "cmp r11, 0x35792468",
+    "jne 2f",
+    "xor rdi, rdi",
+    "jmp 3f",
+    "2: mov rdi, 1",
+    "3: xor rax, rax",
+    "syscall",
+    "4: jmp 4b",
+    ".global preemption_test_end",
+    "preemption_test_end:",
 );
 
 unsafe extern "C" {
@@ -820,6 +856,8 @@ unsafe extern "C" {
     static user_test_end: u8;
     static scheduler_test_start: u8;
     static scheduler_test_end: u8;
+    static preemption_test_start: u8;
+    static preemption_test_end: u8;
 }
 
 #[unsafe(no_mangle)]
@@ -902,7 +940,7 @@ extern "C" fn kmain() -> ! {
         RNG_STATE ^= read_tsc();
     }
 
-    interrupts::initialize(kernel_exception_report);
+    interrupts::initialize(kernel_exception_report, scheduler_timer_preempt);
     if !ps2::initialize() {
         draw_text(
             address,
@@ -921,7 +959,7 @@ extern "C" fn kmain() -> ! {
     }
     input::set_foreground_target(Some(USER_INPUT_TARGET));
     interrupts::enable_keyboard_irq();
-    if !queue_scheduler_self_test() {
+    if !queue_scheduler_self_test(false) {
         draw_scheduler_test_status(false);
         halt();
     }
@@ -984,6 +1022,7 @@ extern "C" fn kernel_run_loop() {
             let mut still_ready = false;
             let mut root_to_free = 0;
             let mut self_test_finished = false;
+            let mut preemption_test_finished = false;
             unsafe {
                 let proc = &mut *core::ptr::addr_of_mut!(SPAWNED[slot]);
                 if proc.used && proc.pid == process.pid {
@@ -1038,6 +1077,10 @@ extern "C" fn kernel_run_loop() {
                         proc.scheduler_test = false;
                         self_test_finished = true;
                     }
+                    if proc.preemption_test && proc.exited {
+                        proc.preemption_test = false;
+                        preemption_test_finished = true;
+                    }
                 }
             }
             if !still_ready {
@@ -1077,6 +1120,30 @@ extern "C" fn kernel_run_loop() {
                     let passed = SCHEDULER_TEST_FAILURES.load(Ordering::Acquire) == 0
                         && SCHEDULER_TEST_SWITCHES.load(Ordering::Acquire) >= 4;
                     draw_scheduler_test_status(passed);
+                    if !queue_scheduler_self_test(true) {
+                        draw_preemption_test_status(false);
+                    }
+                }
+            }
+            if preemption_test_finished {
+                if exit_code != 0 {
+                    PREEMPTION_TEST_FAILURES.fetch_add(1, Ordering::Relaxed);
+                }
+                lock_kernel();
+                unsafe {
+                    let proc = &mut *core::ptr::addr_of_mut!(SPAWNED[slot]);
+                    if proc.used && proc.pid == process.pid {
+                        *proc = SpawnedProc::empty();
+                        PROC_NAMES[slot] = [0; MAX_PROC_NAME];
+                        PROC_NAME_LENS[slot] = 0;
+                    }
+                }
+                unlock_kernel();
+                let completed = PREEMPTION_TEST_EXITS.fetch_add(1, Ordering::AcqRel) + 1;
+                if completed == 2 {
+                    let passed = PREEMPTION_TEST_FAILURES.load(Ordering::Acquire) == 0
+                        && PREEMPTION_TEST_SWITCHES.load(Ordering::Acquire) >= 2;
+                    draw_preemption_test_status(passed);
                 }
             }
         } else {
@@ -1127,6 +1194,34 @@ fn draw_scheduler_test_status(passed: bool) {
         console.pixel_format,
         Console::LEFT,
         72,
+        text,
+        red,
+        green,
+        0x40,
+    );
+}
+
+fn draw_preemption_test_status(passed: bool) {
+    let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
+    if console.is_null() {
+        return;
+    }
+    let console = unsafe { &*console };
+    let (text, red, green) = if passed {
+        ("M4 timer preemption: PASS", 0x40, 0xFF)
+    } else {
+        ("M4 timer preemption: FAIL", 0xFF, 0x40)
+    };
+    debug_write(text);
+    debug_write("\n");
+    draw_text(
+        console.address,
+        console.width,
+        console.height,
+        console.pitch,
+        console.pixel_format,
+        Console::LEFT,
+        88,
         text,
         red,
         green,
@@ -2016,8 +2111,23 @@ fn load_user_elf_into(root: u64, image: &[u8], plan: elf::LoadPlan) -> Result<u6
 }
 
 fn create_scheduler_test_address_space() -> Result<u64, u64> {
-    let code_start = core::ptr::addr_of!(scheduler_test_start);
-    let code_end = core::ptr::addr_of!(scheduler_test_end);
+    create_test_address_space(
+        core::ptr::addr_of!(scheduler_test_start),
+        core::ptr::addr_of!(scheduler_test_end),
+    )
+}
+
+fn create_preemption_test_address_space() -> Result<u64, u64> {
+    create_test_address_space(
+        core::ptr::addr_of!(preemption_test_start),
+        core::ptr::addr_of!(preemption_test_end),
+    )
+}
+
+fn create_test_address_space(
+    code_start: *const u8,
+    code_end: *const u8,
+) -> Result<u64, u64> {
     let code_length = code_end as usize - code_start as usize;
     if code_length == 0 || code_length > PAGE_SIZE as usize {
         return Err(syscall::ENOEXEC);
@@ -2062,12 +2172,17 @@ fn create_scheduler_test_address_space() -> Result<u64, u64> {
     }
 }
 
-fn queue_scheduler_self_test() -> bool {
-    let root_a = match create_scheduler_test_address_space() {
+fn queue_scheduler_self_test(preemption_test: bool) -> bool {
+    let create_address_space = if preemption_test {
+        create_preemption_test_address_space
+    } else {
+        create_scheduler_test_address_space
+    };
+    let root_a = match create_address_space() {
         Ok(root) => root,
         Err(_) => return false,
     };
-    let root_b = match create_scheduler_test_address_space() {
+    let root_b = match create_address_space() {
         Ok(root) => root,
         Err(_) => {
             return unsafe { free_user_address_space(root_a) };
@@ -2096,7 +2211,11 @@ fn queue_scheduler_self_test() -> bool {
     }
 
     let roots = [root_a, root_b];
-    let names: [&[u8]; 2] = [b"m3-yield-a", b"m3-yield-b"];
+    let names: [&[u8]; 2] = if preemption_test {
+        [b"m4-preempt-a", b"m4-preempt-b"]
+    } else {
+        [b"m3-yield-a", b"m3-yield-b"]
+    };
     unsafe {
         for index in 0..free_slots.len() {
             let slot = free_slots[index];
@@ -2114,7 +2233,8 @@ fn queue_scheduler_self_test() -> bool {
                 heap_next: USER_STACK_TOP,
                 context: UserContext::empty(),
                 context_valid: false,
-                scheduler_test: true,
+                scheduler_test: !preemption_test,
+                preemption_test,
                 wait_pid: 0,
                 wait_status_ptr: 0,
                 waited: false,
@@ -2124,9 +2244,15 @@ fn queue_scheduler_self_test() -> bool {
             PROC_NAME_LENS[slot] = names[index].len();
         }
     }
-    SCHEDULER_TEST_SWITCHES.store(0, Ordering::Relaxed);
-    SCHEDULER_TEST_EXITS.store(0, Ordering::Relaxed);
-    SCHEDULER_TEST_FAILURES.store(0, Ordering::Relaxed);
+    if preemption_test {
+        PREEMPTION_TEST_SWITCHES.store(0, Ordering::Relaxed);
+        PREEMPTION_TEST_EXITS.store(0, Ordering::Relaxed);
+        PREEMPTION_TEST_FAILURES.store(0, Ordering::Relaxed);
+    } else {
+        SCHEDULER_TEST_SWITCHES.store(0, Ordering::Relaxed);
+        SCHEDULER_TEST_EXITS.store(0, Ordering::Relaxed);
+        SCHEDULER_TEST_FAILURES.store(0, Ordering::Relaxed);
+    }
     unlock_kernel();
     true
 }
@@ -2702,6 +2828,80 @@ fn syscall_getppid() -> syscall::SyscallResult {
 fn syscall_gettid() -> syscall::SyscallResult {
     syscall::SyscallResult::success(CURRENT_PID.load(Ordering::Acquire).max(1))
 }
+
+extern "C" fn scheduler_timer_preempt(
+    frame: *const interrupts::TimerInterruptFrame,
+) -> bool {
+    if frame.is_null() {
+        return false;
+    }
+
+    let frame = unsafe { &*frame };
+    if frame.cs & 3 != 3 {
+        return false;
+    }
+
+    let pid = CURRENT_PID.load(Ordering::Acquire);
+    if pid == 0 {
+        return false;
+    }
+
+    let context = UserContext {
+        rax: frame.rax,
+        rbx: frame.rbx,
+        rcx: frame.rcx,
+        rdx: frame.rdx,
+        rsi: frame.rsi,
+        rdi: frame.rdi,
+        rbp: frame.rbp,
+        r8: frame.r8,
+        r9: frame.r9,
+        r10: frame.r10,
+        r11: frame.r11,
+        r12: frame.r12,
+        r13: frame.r13,
+        r14: frame.r14,
+        r15: frame.r15,
+        rsp: frame.rsp,
+        rip: frame.rip,
+        rflags: frame.rflags,
+    };
+
+    lock_kernel();
+    let mut current_slot = None;
+    let mut another_ready = false;
+    unsafe {
+        for index in 0..MAX_SPAWNED {
+            let process = *core::ptr::addr_of!(SPAWNED[index]);
+            if process.used && process.pid == pid && !process.exited {
+                current_slot = Some(index);
+            } else if process.used && process.ready && !process.blocked && !process.exited {
+                another_ready = true;
+            }
+        }
+    }
+    let Some(slot) = current_slot else {
+        unlock_kernel();
+        return false;
+    };
+    if !another_ready {
+        unlock_kernel();
+        return false;
+    }
+
+    unsafe {
+        let process = &mut *core::ptr::addr_of_mut!(SPAWNED[slot]);
+        process.context = context;
+        process.context_valid = true;
+        process.ready = true;
+        if process.preemption_test {
+            PREEMPTION_TEST_SWITCHES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    unlock_kernel();
+    true
+}
+
 fn syscall_sched_yield() -> syscall::SyscallResult {
     let pid = CURRENT_PID.load(Ordering::Acquire);
     if pid == 0 {
@@ -2712,6 +2912,7 @@ fn syscall_sched_yield() -> syscall::SyscallResult {
         core::ptr::addr_of!(SYSCALL_USER_CONTEXT).read_volatile()
     };
     context.set_syscall_result(0, 0);
+    context.set_syscall_resume_state();
 
     lock_kernel();
     let mut current_slot = None;
@@ -2827,6 +3028,7 @@ fn syscall_exec(path_ptr: u64, path_len: u64, _argv_ptr: u64, _flags: u64) -> sy
             context: UserContext::empty(),
             context_valid: false,
             scheduler_test: false,
+            preemption_test: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,
@@ -6690,6 +6892,7 @@ fn sys_spawn(path_ptr: u64, path_len: u64, _argv_ptr: u64, _flags: u64) -> sysca
             context: UserContext::empty(),
             context_valid: false,
             scheduler_test: false,
+            preemption_test: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,
@@ -6764,6 +6967,7 @@ fn sys_wait(pid: u64, status_ptr: u64, _options: u64) -> syscall::SyscallResult 
         core::ptr::addr_of!(SYSCALL_USER_CONTEXT).read_volatile()
     };
     context.set_syscall_result(0, 0);
+    context.set_syscall_resume_state();
     unsafe {
         let parent = &mut *core::ptr::addr_of_mut!(SPAWNED[parent_slot]);
         parent.context = context;

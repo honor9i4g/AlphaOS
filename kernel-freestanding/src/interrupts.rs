@@ -12,6 +12,32 @@ const PIT_INPUT_HZ: u32 = 1_193_182;
 const PIT_FREQUENCY_HZ: u32 = 100;
 
 pub type ExceptionReporter = extern "C" fn(u64, u64, u64, u64, u64, u64) -> !;
+pub type TimerPreemptionHandler = extern "C" fn(*const TimerInterruptFrame) -> bool;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct TimerInterruptFrame {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rbx: u64,
+    pub rbp: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rax: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
 
 #[repr(C, packed)]
 struct DescriptorTablePointer {
@@ -98,6 +124,7 @@ static mut IDT: [IdtEntry; IDT_ENTRIES] = [IdtEntry::MISSING; IDT_ENTRIES];
 static mut INTERRUPT_STACK: InterruptStack = InterruptStack([0; INTERRUPT_STACK_SIZE]);
 static mut DOUBLE_FAULT_STACK: DoubleFaultStack = DoubleFaultStack([0; DOUBLE_FAULT_STACK_SIZE]);
 static mut EXCEPTION_REPORTER: Option<ExceptionReporter> = None;
+static mut TIMER_PREEMPTION_HANDLER: Option<TimerPreemptionHandler> = None;
 static TIMER_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 static KEYBOARD_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -228,7 +255,19 @@ global_asm!(
     "RESTORE_REGISTERS",
     "iretq",
     ".endm",
-    "IRQ_STUB timer_irq_stub, timer_irq_handler",
+    ".global timer_irq_stub",
+    "timer_irq_stub:",
+    "SAVE_REGISTERS",
+    "mov rbx, rsp",
+    "and rsp, -16",
+    "mov rdi, rbx",
+    "call timer_irq_dispatch",
+    "test rax, rax",
+    "jnz 1f",
+    "mov rsp, rbx",
+    "RESTORE_REGISTERS",
+    "iretq",
+    "1: jmp kernel_exit_resume",
     "IRQ_STUB keyboard_irq_stub, keyboard_irq_handler",
     ".section .rodata",
     ".global exception_stub_table",
@@ -251,10 +290,15 @@ unsafe extern "C" {
     static exception_stub_table: [u64; EXCEPTION_COUNT];
 }
 
-pub fn initialize(exception_reporter: ExceptionReporter) {
+pub fn initialize(
+    exception_reporter: ExceptionReporter,
+    timer_preemption_handler: TimerPreemptionHandler,
+) {
     unsafe {
         asm!("cli", options(nomem, nostack));
         core::ptr::addr_of_mut!(EXCEPTION_REPORTER).write_volatile(Some(exception_reporter));
+        core::ptr::addr_of_mut!(TIMER_PREEMPTION_HANDLER)
+            .write_volatile(Some(timer_preemption_handler));
     }
     unsafe {
         let stack_top = core::ptr::addr_of_mut!(INTERRUPT_STACK.0)
@@ -388,9 +432,19 @@ pub fn keyboard_irq_count() -> u64 {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn timer_irq_handler() {
+extern "C" fn timer_irq_dispatch(frame: *const TimerInterruptFrame) -> u64 {
     TIMER_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
     end_of_interrupt(0);
+    if frame.is_null() || unsafe { (*frame).cs & 3 } != 3 {
+        return 0;
+    }
+
+    let handler = unsafe { core::ptr::addr_of!(TIMER_PREEMPTION_HANDLER).read_volatile() };
+    if handler.is_some_and(|handler| handler(frame)) {
+        1
+    } else {
+        0
+    }
 }
 
 pub fn record_keyboard_irq() {
