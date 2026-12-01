@@ -97,19 +97,25 @@ const PIPE_BUF_SIZE: usize = 512;
 const MAX_CHANNELS: usize = 8;
 const CHANNEL_BUF_SIZE: usize = 512;
 const MAX_SOCKETS: usize = 8;
-const MAX_FS_FILES: usize = 16;
-const MAX_FILE_SIZE: usize = 1024;
+const MAX_FS_FILES: usize = 64;
+const MAX_FILE_SIZE: usize = 8192;
 const MAX_OPEN_FILES: usize = 16;
 const MAX_SPAWNED: usize = 8;
 const MAX_KERNEL_THREADS: usize = 4;
 const KERNEL_THREAD_STACK_SIZE: usize = 16 * 1024;
 const MAX_HEAP_BLOCKS: usize = 32;
 const MEMORY_TEST_RUN_COUNT: u64 = MAX_HEAP_BLOCKS as u64 + 1;
-const STORAGE_RECORD_SIZE: usize = 8 + 64 + MAX_FILE_SIZE;
-const STORAGE_PAYLOAD_SIZE: usize = MAX_FS_FILES * STORAGE_RECORD_SIZE;
-const STORAGE_PAYLOAD_SECTORS: u64 = (STORAGE_PAYLOAD_SIZE as u64 + 511) / 512;
+const STORAGE_RECORD_HEADER_SIZE: usize = 8;
+const STORAGE_MAX_PAYLOAD_SIZE: usize =
+    MAX_FS_FILES * (STORAGE_RECORD_HEADER_SIZE + 64 + MAX_FILE_SIZE);
+const STORAGE_PAYLOAD_SECTORS: u64 = (STORAGE_MAX_PAYLOAD_SIZE as u64 + 511) / 512;
 const STORAGE_SLOT_SECTORS: u64 = STORAGE_PAYLOAD_SECTORS + 1;
 const STORAGE_REQUIRED_SECTORS: u64 = STORAGE_SLOT_SECTORS * 2;
+const LEGACY_FS_FILES: usize = 16;
+const LEGACY_FILE_SIZE: usize = 1024;
+const LEGACY_RECORD_SIZE: usize = 8 + 64 + LEGACY_FILE_SIZE;
+const LEGACY_PAYLOAD_SIZE: usize = LEGACY_FS_FILES * LEGACY_RECORD_SIZE;
+const LEGACY_SLOT_SECTORS: u64 = (LEGACY_PAYLOAD_SIZE as u64 + 511) / 512 + 1;
 const STORAGE_VOLUME_UNAVAILABLE: u8 = 0;
 const STORAGE_VOLUME_FRESH: u8 = 1;
 const STORAGE_VOLUME_MOUNTED: u8 = 2;
@@ -408,7 +414,7 @@ static mut HEAP_BLOCKS: [HeapBlock; MAX_HEAP_BLOCKS] = [HeapBlock::empty(); MAX_
 static mut SPAWNED: [SpawnedProc; MAX_SPAWNED] = [SpawnedProc::empty(); MAX_SPAWNED];
 static mut KERNEL_THREADS: [KernelThread; MAX_KERNEL_THREADS] =
     [KernelThread::empty(); MAX_KERNEL_THREADS];
-static mut STORAGE_BUFFER: [u8; STORAGE_PAYLOAD_SIZE] = [0; STORAGE_PAYLOAD_SIZE];
+static mut STORAGE_BUFFER: [u8; STORAGE_MAX_PAYLOAD_SIZE] = [0; STORAGE_MAX_PAYLOAD_SIZE];
 static mut KERNEL_THREAD_STACKS: [KernelThreadStack; MAX_KERNEL_THREADS] =
     [const { KernelThreadStack([0; KERNEL_THREAD_STACK_SIZE]) }; MAX_KERNEL_THREADS];
 static mut KERNEL_THREAD_CURRENT: usize = usize::MAX;
@@ -1233,6 +1239,7 @@ global_asm!(
     "memory_test_end:",
     ".global m10_storage_test_start",
     "m10_storage_test_start:",
+    "sub rsp, 8192",
     "mov r15d, 21",
     "lea rdi, [rip + m10_storage_path]",
     "mov esi, 12",
@@ -1243,27 +1250,30 @@ global_asm!(
     "cmp rdx, 2",
     "je .Lm10_storage_seed",
     "test rdx, rdx",
-    "jz .Lm10_storage_opened",
-    "mov edi, edx",
-    "xor eax, eax",
-    "syscall",
-    ".Lm10_storage_opened:",
+    "jnz .Lm10_storage_fail",
     "mov r12, rax",
-    "sub rsp, 16",
-    "mov rdi, r12",
-    "mov rsi, rsp",
     "mov r15d, 23",
     "mov rdi, r12",
     "mov rsi, rsp",
-    "mov edx, 8",
+    "mov edx, 8192",
     "mov eax, 5",
     "syscall",
-    "cmp rax, 8",
+    "cmp rax, 8192",
     "jne .Lm10_storage_fail",
     "mov r15d, 24",
     "mov rbx, 0x45524f545330314d",
     "cmp qword ptr [rsp], rbx",
     "jne .Lm10_storage_fail",
+    "xor r13d, r13d",
+    ".Lm10_storage_verify_large_file:",
+    "mov eax, r13d",
+    "imul eax, eax, 37",
+    "add eax, 11",
+    "cmp byte ptr [rsp + r13 + 8], al",
+    "jne .Lm10_storage_fail",
+    "inc r13d",
+    "cmp r13d, 8184",
+    "jne .Lm10_storage_verify_large_file",
     "mov r15d, 25",
     "mov rdi, r12",
     "lea rsi, [rip + m10_storage_payload]",
@@ -1279,6 +1289,31 @@ global_asm!(
     "test rdx, rdx",
     "jnz .Lm10_storage_fail",
     "mov r15d, 27",
+    "lea rdi, [rip + m10_entry_19]",
+    "mov esi, 13",
+    "mov edx, 1",
+    "xor ecx, ecx",
+    "mov eax, 3",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lm10_storage_fail",
+    "mov r12, rax",
+    "mov r15d, 32",
+    "mov rdi, r12",
+    "mov rsi, rsp",
+    "mov edx, 8",
+    "mov eax, 5",
+    "syscall",
+    "cmp rax, 8",
+    "jne .Lm10_storage_fail",
+    "mov rbx, 0x21454c494630314d",
+    "cmp qword ptr [rsp], rbx",
+    "jne .Lm10_storage_fail",
+    "mov rdi, r12",
+    "mov eax, 4",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lm10_storage_fail",
     "xor edi, edi",
     "xor eax, eax",
     "syscall",
@@ -1291,14 +1326,9 @@ global_asm!(
     "mov eax, 3",
     "syscall",
     "test rdx, rdx",
-    "jz .Lm10_storage_created",
-    "mov edi, edx",
-    "xor eax, eax",
-    "syscall",
-    ".Lm10_storage_created:",
+    "jnz .Lm10_storage_fail",
     "mov r12, rax",
     "mov r15d, 22",
-    "sub rsp, 16",
     "mov rdi, r12",
     "mov rsi, rsp",
     "mov edx, 1",
@@ -1306,13 +1336,24 @@ global_asm!(
     "syscall",
     "cmp rdx, 9",
     "jne .Lm10_storage_fail",
+    "mov rbx, 0x45524f545330314d",
+    "mov qword ptr [rsp], rbx",
+    "xor r13d, r13d",
+    ".Lm10_storage_fill_large_file:",
+    "mov eax, r13d",
+    "imul eax, eax, 37",
+    "add eax, 11",
+    "mov byte ptr [rsp + r13 + 8], al",
+    "inc r13d",
+    "cmp r13d, 8184",
+    "jne .Lm10_storage_fill_large_file",
     "mov r15d, 29",
     "mov rdi, r12",
-    "lea rsi, [rip + m10_storage_payload]",
-    "mov edx, 8",
+    "mov rsi, rsp",
+    "mov edx, 8192",
     "mov eax, 6",
     "syscall",
-    "cmp rax, 8",
+    "cmp rax, 8192",
     "je .Lm10_storage_write_succeeded",
     "test rdx, rdx",
     "jz .Lm10_storage_short_write",
@@ -1324,6 +1365,43 @@ global_asm!(
     "xor eax, eax",
     "syscall",
     ".Lm10_storage_write_succeeded:",
+    "mov rbx, r12",
+    "xor r14d, r14d",
+    ".Lm10_storage_create_many_files:",
+    "mov eax, r14d",
+    "xor edx, edx",
+    "mov ecx, 10",
+    "div ecx",
+    "add al, 48",
+    "add dl, 48",
+    "lea rdi, [rip + m10_entry_path]",
+    "mov byte ptr [rdi + 11], al",
+    "mov byte ptr [rdi + 12], dl",
+    "mov esi, 13",
+    "mov edx, 14",
+    "xor ecx, ecx",
+    "mov eax, 3",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lm10_storage_fail",
+    "mov r12, rax",
+    "mov r15d, 33",
+    "mov rdi, r12",
+    "lea rsi, [rip + m10_entry_payload]",
+    "mov edx, 8",
+    "mov eax, 6",
+    "syscall",
+    "cmp rax, 8",
+    "jne .Lm10_storage_fail",
+    "mov rdi, r12",
+    "mov eax, 4",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lm10_storage_fail",
+    "inc r14d",
+    "cmp r14d, 20",
+    "jne .Lm10_storage_create_many_files",
+    "mov r12, rbx",
     "mov r15d, 20",
     "mov rdi, r12",
     "mov eax, 216",
@@ -1350,6 +1428,9 @@ global_asm!(
     "6: jmp 6b",
     "m10_storage_path: .ascii \"/m10-persist\"",
     "m10_storage_payload: .ascii \"M10STORE\"",
+    "m10_entry_path: .ascii \"/m10-entry-00\"",
+    "m10_entry_19: .ascii \"/m10-entry-19\"",
+    "m10_entry_payload: .ascii \"M10FILE!\"",
     ".global m10_storage_test_end",
     "m10_storage_test_end:",
     ".global fault_survivor_test_start",
@@ -7749,69 +7830,118 @@ fn storage_mount_fs() {
     }
     debug_write("M10 ATA primary slave: found\n");
 
-    let mut best: Option<(usize, u64)> = None;
+    let mut best: Option<(usize, u64, usize, u32)> = None;
+    let mut legacy_best: Option<(u64, u64, usize)> = None;
     let mut invalid_slot_seen = false;
     for slot in 0..2 {
-        match storage_validate_slot(slot) {
-            Ok(Some(generation)) => {
-                if best.map_or(true, |(_, best_generation)| generation > best_generation) {
-                    best = Some((slot, generation));
+        let base = storage_slot_base(slot);
+        match storage_validate_slot(base) {
+            Ok(Some((generation, payload_len, record_count, 2))) => {
+                if best.map_or(true, |(_, best_generation, _, _)| generation > best_generation) {
+                    best = Some((slot, generation, payload_len, record_count));
                 }
             }
+            Ok(Some((generation, payload_len, _, 1))) if slot == 0 => {
+                legacy_best = Some((base, generation, payload_len));
+            }
+            Ok(Some(_)) => invalid_slot_seen = true,
             Ok(None) => {}
             Err(()) => invalid_slot_seen = true,
         }
     }
 
-    if let Some((slot, generation)) = best {
-        if !storage_read_payload(slot) || !storage_decode_payload() {
+    if let Some((slot, generation, payload_len, record_count)) = best {
+        let base = storage_slot_base(slot);
+        if !storage_read_payload(base, payload_len)
+            || !storage_decode_payload(payload_len, record_count as usize)
+        {
             STORAGE_VOLUME_STATE.store(STORAGE_VOLUME_CORRUPT, Ordering::Release);
             return;
         }
         STORAGE_ACTIVE_SLOT.store(slot as u8, Ordering::Relaxed);
         STORAGE_GENERATION.store(generation, Ordering::Relaxed);
         STORAGE_VOLUME_STATE.store(STORAGE_VOLUME_MOUNTED, Ordering::Release);
-        debug_write("M10 filesystem snapshot: mounted\n");
+        debug_write("M10 AlphaFS: mounted\n");
+        return;
+    }
+
+    match storage_validate_slot(LEGACY_SLOT_SECTORS) {
+        Ok(Some((generation, payload_len, _, 1))) => {
+            if legacy_best.map_or(true, |(_, best_generation, _)| generation > best_generation) {
+                legacy_best = Some((LEGACY_SLOT_SECTORS, generation, payload_len));
+            }
+        }
+        Ok(Some(_)) => invalid_slot_seen = true,
+        Ok(None) => {}
+        Err(()) => invalid_slot_seen = true,
+    }
+
+    if let Some((base, generation, payload_len)) = legacy_best {
+        if !storage_read_payload(base, payload_len) || !storage_decode_legacy_payload() {
+            STORAGE_VOLUME_STATE.store(STORAGE_VOLUME_CORRUPT, Ordering::Release);
+            return;
+        }
+        STORAGE_ACTIVE_SLOT.store(0, Ordering::Relaxed);
+        STORAGE_GENERATION.store(generation, Ordering::Relaxed);
+        STORAGE_VOLUME_STATE.store(STORAGE_VOLUME_MOUNTED, Ordering::Release);
+        debug_write("M10 AlphaFS: legacy snapshot mounted\n");
     } else if invalid_slot_seen {
         STORAGE_VOLUME_STATE.store(STORAGE_VOLUME_CORRUPT, Ordering::Release);
-        debug_write("M10 filesystem snapshot: corrupt\n");
+        debug_write("M10 AlphaFS: invalid volume\n");
     } else {
         STORAGE_ACTIVE_SLOT.store(1, Ordering::Relaxed);
         STORAGE_GENERATION.store(0, Ordering::Relaxed);
         STORAGE_VOLUME_STATE.store(STORAGE_VOLUME_FRESH, Ordering::Release);
-        debug_write("M10 filesystem snapshot: blank\n");
+        debug_write("M10 AlphaFS: blank volume\n");
     }
 }
 
-fn storage_validate_slot(slot: usize) -> Result<Option<u64>, ()> {
+fn storage_validate_slot(base: u64) -> Result<Option<(u64, usize, u32, u32)>, ()> {
     let mut header = [0u8; 512];
-    if !storage::read_sector(storage_slot_base(slot), &mut header) {
+    if !storage::read_sector(base, &mut header) {
         return Err(());
     }
-    if &header[..8] != b"ALPHAFS1" {
+    if header.iter().all(|&byte| byte == 0) {
         return Ok(None);
     }
-    if storage_read_u32(&header, 8) != 1
-        || storage_read_u32(&header, 20) as usize != STORAGE_PAYLOAD_SIZE
-        || !storage_read_payload(slot)
-        || storage_checksum(STORAGE_PAYLOAD_SIZE) != storage_read_u32(&header, 24)
-        || !storage_validate_payload()
-    {
+    if &header[..8] != b"ALPHAFS1" {
         return Err(());
     }
-    Ok(Some(storage_read_u64(&header, 12)))
+    let version = storage_read_u32(&header, 8);
+    let generation = storage_read_u64(&header, 12);
+    let payload_len = storage_read_u32(&header, 20) as usize;
+    let checksum = storage_read_u32(&header, 24);
+    let record_count = storage_read_u32(&header, 28);
+    let valid = match version {
+        1 => {
+            payload_len == LEGACY_PAYLOAD_SIZE
+                && storage_read_payload(base, payload_len)
+                && storage_checksum(payload_len) == checksum
+                && storage_validate_legacy_payload()
+        }
+        2 => {
+            payload_len <= STORAGE_MAX_PAYLOAD_SIZE
+                && storage_read_payload(base, payload_len)
+                && storage_checksum(payload_len) == checksum
+                && storage_validate_payload(payload_len, record_count as usize)
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(());
+    }
+    Ok(Some((generation, payload_len, record_count, version)))
 }
 
-fn storage_read_payload(slot: usize) -> bool {
-    let base = storage_slot_base(slot) + 1;
+fn storage_read_payload(base: u64, payload_len: usize) -> bool {
     let buffer = core::ptr::addr_of_mut!(STORAGE_BUFFER).cast::<u8>();
     let mut sector = [0u8; 512];
     let mut offset = 0usize;
-    while offset < STORAGE_PAYLOAD_SIZE {
-        if !storage::read_sector(base + (offset / 512) as u64, &mut sector) {
+    while offset < payload_len {
+        if !storage::read_sector(base + 1 + (offset / 512) as u64, &mut sector) {
             return false;
         }
-        let length = core::cmp::min(512, STORAGE_PAYLOAD_SIZE - offset);
+        let length = core::cmp::min(512, payload_len - offset);
         unsafe {
             core::ptr::copy_nonoverlapping(sector.as_ptr(), buffer.add(offset), length);
         }
@@ -7820,20 +7950,70 @@ fn storage_read_payload(slot: usize) -> bool {
     true
 }
 
-fn storage_validate_payload() -> bool {
+fn storage_validate_payload(payload_len: usize, record_count: usize) -> bool {
+    if record_count > MAX_FS_FILES || payload_len > STORAGE_MAX_PAYLOAD_SIZE {
+        return false;
+    }
+    let payload = unsafe {
+        core::slice::from_raw_parts(core::ptr::addr_of!(STORAGE_BUFFER).cast::<u8>(), payload_len)
+    };
+    let mut cursor = 0usize;
+    let mut name_ranges = [(0usize, 0usize); MAX_FS_FILES];
+    for index in 0..record_count {
+        let Some(header_end) = cursor.checked_add(STORAGE_RECORD_HEADER_SIZE) else {
+            return false;
+        };
+        if header_end > payload_len {
+            return false;
+        }
+        let name_len = u16::from_le_bytes([payload[cursor], payload[cursor + 1]]) as usize;
+        let flags = u16::from_le_bytes([payload[cursor + 2], payload[cursor + 3]]);
+        let size = storage_read_u32(payload, cursor + 4) as usize;
+        if name_len == 0 || name_len > 64 || flags > 1 || size > MAX_FILE_SIZE {
+            return false;
+        }
+        if flags == 1 && size != 0 {
+            return false;
+        }
+        let name_start = header_end;
+        let Some(data_start) = name_start.checked_add(name_len) else {
+            return false;
+        };
+        let Some(record_end) = data_start.checked_add(size) else {
+            return false;
+        };
+        if record_end > payload_len {
+            return false;
+        }
+        for previous in 0..index {
+            let (previous_start, previous_len) = name_ranges[previous];
+            if previous_len == name_len
+                && payload[previous_start..previous_start + previous_len]
+                    == payload[name_start..name_start + name_len]
+            {
+                return false;
+            }
+        }
+        name_ranges[index] = (name_start, name_len);
+        cursor = record_end;
+    }
+    cursor == payload_len
+}
+
+fn storage_validate_legacy_payload() -> bool {
     let payload = unsafe {
         core::slice::from_raw_parts(
             core::ptr::addr_of!(STORAGE_BUFFER).cast::<u8>(),
-            STORAGE_PAYLOAD_SIZE,
+            LEGACY_PAYLOAD_SIZE,
         )
     };
-    for index in 0..MAX_FS_FILES {
-        let offset = index * STORAGE_RECORD_SIZE;
+    for index in 0..LEGACY_FS_FILES {
+        let offset = index * LEGACY_RECORD_SIZE;
         let used = payload[offset];
         let is_dir = payload[offset + 1];
         let name_len = u16::from_le_bytes([payload[offset + 2], payload[offset + 3]]) as usize;
         let size = storage_read_u32(payload, offset + 4) as usize;
-        if used > 1 || is_dir > 1 || name_len > 64 || size > MAX_FILE_SIZE {
+        if used > 1 || is_dir > 1 || name_len > 64 || size > LEGACY_FILE_SIZE {
             return false;
         }
         if used == 0 {
@@ -7847,7 +8027,7 @@ fn storage_validate_payload() -> bool {
         }
         let name = &payload[offset + 8..offset + 8 + name_len];
         for previous in 0..index {
-            let previous_offset = previous * STORAGE_RECORD_SIZE;
+            let previous_offset = previous * LEGACY_RECORD_SIZE;
             if payload[previous_offset] == 1 {
                 let previous_len = u16::from_le_bytes([
                     payload[previous_offset + 2],
@@ -7864,36 +8044,71 @@ fn storage_validate_payload() -> bool {
     true
 }
 
-fn storage_decode_payload() -> bool {
-    if !storage_validate_payload() {
+fn storage_decode_payload(payload_len: usize, record_count: usize) -> bool {
+    if !storage_validate_payload(payload_len, record_count) {
+        return false;
+    }
+    let payload = unsafe {
+        core::slice::from_raw_parts(core::ptr::addr_of!(STORAGE_BUFFER).cast::<u8>(), payload_len)
+    };
+    let files = core::ptr::addr_of_mut!(FS_FILES).cast::<FsFile>();
+    unsafe {
+        for index in 0..MAX_FS_FILES {
+            files.add(index).write(FsFile::empty());
+        }
+    }
+    let mut cursor = 0usize;
+    for index in 0..record_count {
+        let name_len = u16::from_le_bytes([payload[cursor], payload[cursor + 1]]) as usize;
+        let is_dir = u16::from_le_bytes([payload[cursor + 2], payload[cursor + 3]]) == 1;
+        let size = storage_read_u32(payload, cursor + 4) as usize;
+        let name_start = cursor + STORAGE_RECORD_HEADER_SIZE;
+        let data_start = name_start + name_len;
+        unsafe {
+            let file = &mut *files.add(index);
+            file.used = true;
+            file.is_dir = is_dir;
+            file.name_len = name_len;
+            file.name[..name_len].copy_from_slice(&payload[name_start..data_start]);
+            file.size = size;
+            file.data[..size].copy_from_slice(&payload[data_start..data_start + size]);
+        }
+        cursor = data_start + size;
+    }
+    true
+}
+
+fn storage_decode_legacy_payload() -> bool {
+    if !storage_validate_legacy_payload() {
         return false;
     }
     let payload = unsafe {
         core::slice::from_raw_parts(
             core::ptr::addr_of!(STORAGE_BUFFER).cast::<u8>(),
-            STORAGE_PAYLOAD_SIZE,
+            LEGACY_PAYLOAD_SIZE,
         )
     };
-    let mut files = [FsFile::empty(); MAX_FS_FILES];
-    for index in 0..MAX_FS_FILES {
-        let offset = index * STORAGE_RECORD_SIZE;
-        if payload[offset] == 0 {
-            continue;
-        }
-        let name_len = u16::from_le_bytes([payload[offset + 2], payload[offset + 3]]) as usize;
-        let size = storage_read_u32(payload, offset + 4) as usize;
-        let mut file = FsFile::empty();
-        file.used = true;
-        file.is_dir = payload[offset + 1] != 0;
-        file.name_len = name_len;
-        file.size = size;
-        file.name.copy_from_slice(&payload[offset + 8..offset + 72]);
-        file.data
-            .copy_from_slice(&payload[offset + 72..offset + STORAGE_RECORD_SIZE]);
-        files[index] = file;
-    }
+    let files = core::ptr::addr_of_mut!(FS_FILES).cast::<FsFile>();
     unsafe {
-        core::ptr::addr_of_mut!(FS_FILES).write(files);
+        for index in 0..MAX_FS_FILES {
+            files.add(index).write(FsFile::empty());
+        }
+        for index in 0..LEGACY_FS_FILES {
+            let offset = index * LEGACY_RECORD_SIZE;
+            if payload[offset] == 0 {
+                continue;
+            }
+            let file = &mut *files.add(index);
+            file.used = true;
+            file.is_dir = payload[offset + 1] != 0;
+            file.name_len =
+                u16::from_le_bytes([payload[offset + 2], payload[offset + 3]]) as usize;
+            file.size = storage_read_u32(payload, offset + 4) as usize;
+            file.name.copy_from_slice(&payload[offset + 8..offset + 72]);
+            file.data[..file.size].copy_from_slice(
+                &payload[offset + 72..offset + 72 + file.size],
+            );
+        }
     }
     true
 }
@@ -7908,20 +8123,25 @@ fn storage_persist_fs() -> Result<(), u64> {
     }
 
     lock_kernel();
-    storage_serialize_fs();
+    let serialized = storage_serialize_fs();
     unlock_kernel();
+    let (payload_len, record_count) = serialized?;
 
-    let payload_checksum = storage_checksum(STORAGE_PAYLOAD_SIZE);
+    let payload_checksum = storage_checksum(payload_len);
     let current_slot = STORAGE_ACTIVE_SLOT.load(Ordering::Relaxed) as usize;
     let target_slot = 1 - current_slot;
     let generation = STORAGE_GENERATION.load(Ordering::Relaxed).wrapping_add(1);
     let base = storage_slot_base(target_slot);
     let buffer = core::ptr::addr_of!(STORAGE_BUFFER).cast::<u8>();
+    let invalid_header = [0u8; 512];
+    if !storage::write_sector(base, &invalid_header) {
+        return Err(syscall::EIO);
+    }
     let mut sector = [0u8; 512];
     let mut offset = 0usize;
-    while offset < STORAGE_PAYLOAD_SIZE {
+    while offset < payload_len {
         sector.fill(0);
-        let length = core::cmp::min(512, STORAGE_PAYLOAD_SIZE - offset);
+        let length = core::cmp::min(512, payload_len - offset);
         unsafe {
             core::ptr::copy_nonoverlapping(buffer.add(offset), sector.as_mut_ptr(), length);
         }
@@ -7933,10 +8153,11 @@ fn storage_persist_fs() -> Result<(), u64> {
 
     let mut header = [0u8; 512];
     header[..8].copy_from_slice(b"ALPHAFS1");
-    header[8..12].copy_from_slice(&1u32.to_le_bytes());
+    header[8..12].copy_from_slice(&2u32.to_le_bytes());
     header[12..20].copy_from_slice(&generation.to_le_bytes());
-    header[20..24].copy_from_slice(&(STORAGE_PAYLOAD_SIZE as u32).to_le_bytes());
+    header[20..24].copy_from_slice(&(payload_len as u32).to_le_bytes());
     header[24..28].copy_from_slice(&payload_checksum.to_le_bytes());
+    header[28..32].copy_from_slice(&record_count.to_le_bytes());
     if !storage::write_sector(base, &header) {
         return Err(syscall::EIO);
     }
@@ -7946,28 +8167,51 @@ fn storage_persist_fs() -> Result<(), u64> {
     Ok(())
 }
 
-fn storage_serialize_fs() {
+fn storage_serialize_fs() -> Result<(usize, u32), u64> {
     let buffer = core::ptr::addr_of_mut!(STORAGE_BUFFER).cast::<u8>();
+    let files = core::ptr::addr_of!(FS_FILES).cast::<FsFile>();
+    let mut cursor = 0usize;
+    let mut record_count = 0u32;
     unsafe {
-        core::ptr::write_bytes(buffer, 0, STORAGE_PAYLOAD_SIZE);
-        let files = core::ptr::addr_of!(FS_FILES).cast::<FsFile>();
+        core::ptr::write_bytes(buffer, 0, STORAGE_MAX_PAYLOAD_SIZE);
         for index in 0..MAX_FS_FILES {
             let file = &*files.add(index);
-            let offset = index * STORAGE_RECORD_SIZE;
-            buffer.add(offset).write(u8::from(file.used));
-            buffer.add(offset + 1).write(u8::from(file.is_dir));
+            if !file.used {
+                continue;
+            }
+            if file.name_len == 0
+                || file.name_len > file.name.len()
+                || file.size > file.data.len()
+            {
+                return Err(syscall::EIO);
+            }
+            let Some(name_end) = cursor.checked_add(STORAGE_RECORD_HEADER_SIZE + file.name_len)
+            else {
+                return Err(syscall::ENOSPC);
+            };
+            let Some(record_end) = name_end.checked_add(file.size) else {
+                return Err(syscall::ENOSPC);
+            };
+            if record_end > STORAGE_MAX_PAYLOAD_SIZE {
+                return Err(syscall::ENOSPC);
+            }
             let name_len = (file.name_len as u16).to_le_bytes();
+            let flags = u16::from(file.is_dir).to_le_bytes();
             let size = (file.size as u32).to_le_bytes();
-            core::ptr::copy_nonoverlapping(name_len.as_ptr(), buffer.add(offset + 2), 2);
-            core::ptr::copy_nonoverlapping(size.as_ptr(), buffer.add(offset + 4), 4);
-            core::ptr::copy_nonoverlapping(file.name.as_ptr(), buffer.add(offset + 8), 64);
+            core::ptr::copy_nonoverlapping(name_len.as_ptr(), buffer.add(cursor), 2);
+            core::ptr::copy_nonoverlapping(flags.as_ptr(), buffer.add(cursor + 2), 2);
+            core::ptr::copy_nonoverlapping(size.as_ptr(), buffer.add(cursor + 4), 4);
+            core::ptr::copy_nonoverlapping(file.name.as_ptr(), buffer.add(cursor + 8), file.name_len);
             core::ptr::copy_nonoverlapping(
                 file.data.as_ptr(),
-                buffer.add(offset + 72),
-                MAX_FILE_SIZE,
+                buffer.add(name_end),
+                file.size,
             );
+            cursor = record_end;
+            record_count = record_count.checked_add(1).ok_or(syscall::ENOSPC)?;
         }
     }
+    Ok((cursor, record_count))
 }
 
 fn storage_checksum(length: usize) -> u32 {
