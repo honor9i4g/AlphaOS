@@ -13,7 +13,7 @@ without losing the existing QEMU-testable shell.
   ring-3/syscall entry, RAMFS, input/framebuffer console, ELF64 loader, and
   M1 app-execution foundations (spawn/exec/wait/exit-to-kernel resume path),
   the M6 boot init and userspace launcher, and M7 cooperative kernel-thread
-  foundations.
+  foundations plus M8 message-channel and semaphore primitives.
 - **Not yet a full app-capable OS**: running Paint/Calculator-style or
   third-party apps smoothly still requires major layers: preemptive and
   user-managed threads, per-process FPU/SIMD state, SMP scheduling, userspace
@@ -25,8 +25,9 @@ without losing the existing QEMU-testable shell.
   freestanding ELF and the kernel reaches its framebuffer console. QEMU
   self-tests verify M3 private mappings/cooperative switching, M4 preemptive
   ring-3 switching, M5 user-fault isolation, M6 init launching a userspace ELF,
-  and M7 process lifecycle plus cooperative kernel-thread switching; an
-  interactive shell and a stable OS are still outstanding.
+  M7 process lifecycle and cooperative kernel-thread switching, and M8 IPC
+  channel/semaphore behavior; an interactive shell and a stable OS are still
+  outstanding.
 
 ## Freestanding syscall ABI
 
@@ -170,6 +171,20 @@ yield repeatedly and complete. QEMU reports `M7 process lifecycle: PASS` and
 Kernel threads are currently cooperative and internal to the kernel; there is
 no user-facing thread API, timer preemption for kernel threads, FPU/SIMD context
 management, or SMP scheduling.
+
+## M8 IPC and synchronization primitives (complete)
+
+Channel pairs now have connected endpoints: sending through one endpoint queues
+data for the peer to receive. Empty receives return `EAGAIN` while the peer is
+open and EOF after the peer closes; sends after peer closure return `EPIPE`.
+The boot userspace test also verifies semaphore create, post, wait/try-wait, and
+destroy behavior.
+
+The QEMU-launched `/bin/ipc-test` checks empty receive, message round-trip,
+peer-close errors, and semaphore state transitions. It reports
+`M8 IPC and sync: PASS` only after all checks succeed. This is a minimal
+single-machine IPC foundation: blocking waits, cross-process handle transfer,
+and a complete synchronization/thread API are not implemented.
 
 Run the focused ELF validation tests from the repository root:
 

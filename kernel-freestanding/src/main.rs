@@ -130,6 +130,7 @@ impl PipeSlot {
 #[derive(Clone, Copy)]
 struct ChannelSlot {
     used: bool,
+    peer: usize,
     head: usize,
     len: usize,
     buf: [u8; CHANNEL_BUF_SIZE],
@@ -139,6 +140,7 @@ impl ChannelSlot {
     const fn empty() -> Self {
         Self {
             used: false,
+            peer: MAX_CHANNELS,
             head: 0,
             len: 0,
             buf: [0; CHANNEL_BUF_SIZE],
@@ -318,6 +320,7 @@ struct SpawnedProc {
     user_fault_test: bool,
     fault_survivor_test: bool,
     init_process: bool,
+    ipc_test_process: bool,
     wait_pid: u64,
     wait_status_ptr: u64,
     waited: bool,
@@ -343,6 +346,7 @@ impl SpawnedProc {
             user_fault_test: false,
             fault_survivor_test: false,
             init_process: false,
+            ipc_test_process: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,
@@ -1000,6 +1004,105 @@ global_asm!(
     "11: jmp 11b",
     ".global launcher_exit_seven_end",
     "launcher_exit_seven_end:",
+    ".global ipc_test_start",
+    "ipc_test_start:",
+    "mov rdi, 0x0000400001003fe0",
+    "xor esi, esi",
+    "mov eax, 26",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lipc_test_fail",
+    "mov r12, qword ptr [rdi]",
+    "mov r13, qword ptr [rdi + 8]",
+    "test r12, r12",
+    "jz .Lipc_test_fail",
+    "test r13, r13",
+    "jz .Lipc_test_fail",
+    "mov rdi, r13",
+    "mov rsi, 0x0000400001003fd0",
+    "mov edx, 4",
+    "xor ecx, ecx",
+    "mov eax, 28",
+    "syscall",
+    "cmp rdx, 11",
+    "jne .Lipc_test_fail",
+    "lea rsi, [rip + ipc_test_payload]",
+    "mov rdi, r12",
+    "mov edx, 4",
+    "xor ecx, ecx",
+    "mov eax, 27",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lipc_test_fail",
+    "cmp rax, 4",
+    "jne .Lipc_test_fail",
+    "mov rdi, r13",
+    "mov rsi, 0x0000400001003fd0",
+    "mov edx, 4",
+    "xor ecx, ecx",
+    "mov eax, 28",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lipc_test_fail",
+    "cmp rax, 4",
+    "jne .Lipc_test_fail",
+    "cmp dword ptr [rsi], 0x21435049",
+    "jne .Lipc_test_fail",
+    "mov rdi, r13",
+    "mov eax, 29",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lipc_test_fail",
+    "lea rsi, [rip + ipc_test_payload]",
+    "mov rdi, r12",
+    "mov edx, 4",
+    "xor ecx, ecx",
+    "mov eax, 27",
+    "syscall",
+    "cmp rdx, 32",
+    "jne .Lipc_test_fail",
+    "mov rdi, r12",
+    "mov eax, 29",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lipc_test_fail",
+    "xor edi, edi",
+    "mov eax, 165",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lipc_test_fail",
+    "mov r12, rax",
+    "mov rdi, r12",
+    "mov eax, 166",
+    "syscall",
+    "cmp rdx, 11",
+    "jne .Lipc_test_fail",
+    "mov rdi, r12",
+    "mov eax, 167",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lipc_test_fail",
+    "mov rdi, r12",
+    "mov eax, 166",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lipc_test_fail",
+    "mov rdi, r12",
+    "mov eax, 168",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lipc_test_fail",
+    "xor edi, edi",
+    "xor eax, eax",
+    "syscall",
+    ".Lipc_test_fail:",
+    "mov edi, 1",
+    "xor eax, eax",
+    "syscall",
+    ".Lipc_test_hang: jmp .Lipc_test_hang",
+    "ipc_test_payload: .ascii \"IPC!\"",
+    ".global ipc_test_end",
+    "ipc_test_end:",
     ".global fault_survivor_test_start",
     "fault_survivor_test_start:",
     "xor rdi, rdi",
@@ -1050,6 +1153,8 @@ unsafe extern "C" {
     static launcher_demo_end: u8;
     static launcher_exit_seven_start: u8;
     static launcher_exit_seven_end: u8;
+    static ipc_test_start: u8;
+    static ipc_test_end: u8;
     static fault_survivor_test_start: u8;
     static fault_survivor_test_end: u8;
 }
@@ -1224,6 +1329,7 @@ extern "C" fn kernel_run_loop() {
             let mut user_fault_test_finished = false;
             let mut fault_survivor_test_finished = false;
             let mut init_process_finished = false;
+            let mut ipc_test_finished = false;
             unsafe {
                 let proc = &mut *core::ptr::addr_of_mut!(SPAWNED[slot]);
                 if proc.used && proc.pid == process.pid {
@@ -1293,6 +1399,10 @@ extern "C" fn kernel_run_loop() {
                     if proc.init_process && proc.exited {
                         proc.init_process = false;
                         init_process_finished = true;
+                    }
+                    if proc.ipc_test_process && proc.exited {
+                        proc.ipc_test_process = false;
+                        ipc_test_finished = true;
                     }
                 }
             }
@@ -1403,6 +1513,22 @@ extern "C" fn kernel_run_loop() {
                 draw_init_launcher_status(exit_code == 0);
                 draw_process_lifecycle_status(exit_code == 0);
                 draw_kernel_thread_status(run_kernel_thread_self_test());
+                if !queue_ipc_self_test() {
+                    draw_ipc_test_status(false);
+                }
+            }
+            if ipc_test_finished {
+                lock_kernel();
+                unsafe {
+                    let proc = &mut *core::ptr::addr_of_mut!(SPAWNED[slot]);
+                    if proc.used && proc.pid == process.pid {
+                        *proc = SpawnedProc::empty();
+                        PROC_NAMES[slot] = [0; MAX_PROC_NAME];
+                        PROC_NAME_LENS[slot] = 0;
+                    }
+                }
+                unlock_kernel();
+                draw_ipc_test_status(exit_code == 0);
             }
         } else {
             interrupts::wait_for_interrupt();
@@ -1592,6 +1718,34 @@ fn draw_kernel_thread_status(passed: bool) {
         console.pixel_format,
         Console::LEFT,
         152,
+        text,
+        red,
+        green,
+        0x40,
+    );
+}
+
+fn draw_ipc_test_status(passed: bool) {
+    let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
+    if console.is_null() {
+        return;
+    }
+    let console = unsafe { &*console };
+    let (text, red, green) = if passed {
+        ("M8 IPC and sync: PASS", 0x40, 0xFF)
+    } else {
+        ("M8 IPC and sync: FAIL", 0xFF, 0x40)
+    };
+    debug_write(text);
+    debug_write("\n");
+    draw_text(
+        console.address,
+        console.width,
+        console.height,
+        console.pitch,
+        console.pixel_format,
+        Console::LEFT,
+        168,
         text,
         red,
         green,
@@ -2675,6 +2829,7 @@ fn queue_boot_self_test(kind: BootSelfTest) -> bool {
                 fault_survivor_test: matches!(kind, BootSelfTest::UserFaultIsolation)
                     && index == 1,
                 init_process: false,
+                ipc_test_process: false,
                 wait_pid: 0,
                 wait_status_ptr: 0,
                 waited: false,
@@ -2744,11 +2899,63 @@ fn queue_init_process() -> bool {
             user_fault_test: false,
             fault_survivor_test: false,
             init_process: true,
+            ipc_test_process: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,
         };
         let name = b"/sbin/init";
+        PROC_NAMES[slot][..name.len()].copy_from_slice(name);
+        PROC_NAME_LENS[slot] = name.len();
+        core::ptr::addr_of_mut!(SCHEDULER_CURSOR)
+            .write_volatile((slot + MAX_SPAWNED - 1) % MAX_SPAWNED);
+    }
+    unlock_kernel();
+    true
+}
+
+fn queue_ipc_self_test() -> bool {
+    let (entry, address_space_root) = match load_user_elf(b"/bin/ipc-test") {
+        Ok(program) => program,
+        Err(_) => return false,
+    };
+
+    lock_kernel();
+    let slot = (0..MAX_SPAWNED).find(|&index| unsafe { !SPAWNED[index].used });
+    let Some(slot) = slot else {
+        unlock_kernel();
+        if !unsafe { free_user_address_space(address_space_root) } {
+            halt();
+        }
+        return false;
+    };
+
+    let pid = NEXT_SPAWN_PID.fetch_add(1, Ordering::Relaxed);
+    unsafe {
+        SPAWNED[slot] = SpawnedProc {
+            used: true,
+            pid,
+            parent_pid: 0,
+            exited: false,
+            exit_code: 0,
+            ready: true,
+            blocked: false,
+            entry,
+            address_space_root,
+            heap_next: USER_STACK_TOP,
+            context: UserContext::empty(),
+            context_valid: false,
+            scheduler_test: false,
+            preemption_test: false,
+            user_fault_test: false,
+            fault_survivor_test: false,
+            init_process: false,
+            ipc_test_process: true,
+            wait_pid: 0,
+            wait_status_ptr: 0,
+            waited: false,
+        };
+        let name = b"m8-ipc-test";
         PROC_NAMES[slot][..name.len()].copy_from_slice(name);
         PROC_NAME_LENS[slot] = name.len();
         core::ptr::addr_of_mut!(SCHEDULER_CURSOR)
@@ -3690,6 +3897,7 @@ fn syscall_exec(path_ptr: u64, path_len: u64, _argv_ptr: u64, _flags: u64) -> sy
             user_fault_test: false,
             fault_survivor_test: false,
             init_process: false,
+            ipc_test_process: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,
@@ -6697,9 +6905,11 @@ fn channel_pair_create(out_ptr: u64, _flags: u64) -> syscall::SyscallResult {
         return syscall_error(syscall::ENOMEM);
     }
     for &slot in &slots {
+        let peer = if slot == slots[0] { slots[1] } else { slots[0] };
         unsafe {
             CHANNELS[slot] = ChannelSlot {
                 used: true,
+                peer,
                 head: 0,
                 len: 0,
                 buf: [0; CHANNEL_BUF_SIZE],
@@ -6735,12 +6945,23 @@ fn channel_send(handle: u64, buffer: u64, length: u64, _flags: u64) -> syscall::
         return syscall_error(syscall::EBADF);
     }
     lock_kernel();
-    let ch = unsafe { &mut CHANNELS[slot] };
-    if !ch.used {
+    let channels = unsafe { core::ptr::addr_of_mut!(CHANNELS).cast::<ChannelSlot>() };
+    let endpoint = unsafe { channels.add(slot) };
+    if !unsafe { (*endpoint).used } {
         unlock_kernel();
         return syscall_error(syscall::EBADF);
     }
-    let space = CHANNEL_BUF_SIZE - ch.len;
+    let peer = unsafe { (*endpoint).peer };
+    if peer >= MAX_CHANNELS || peer == slot {
+        unlock_kernel();
+        return syscall_error(syscall::ENOTCONN);
+    }
+    let destination = unsafe { channels.add(peer) };
+    if !unsafe { (*destination).used } {
+        unlock_kernel();
+        return syscall_error(syscall::EPIPE);
+    }
+    let space = CHANNEL_BUF_SIZE - unsafe { (*destination).len };
     let to_write = core::cmp::min(len, space);
     if to_write == 0 {
         unlock_kernel();
@@ -6751,10 +6972,10 @@ fn channel_send(handle: u64, buffer: u64, length: u64, _flags: u64) -> syscall::
         core::ptr::copy_nonoverlapping(buffer as *const u8, tmp.as_mut_ptr(), to_write);
     }
     for i in 0..to_write {
-        let idx = (ch.head + ch.len + i) % CHANNEL_BUF_SIZE;
-        ch.buf[idx] = tmp[i];
+        let idx = unsafe { ((*destination).head + (*destination).len + i) % CHANNEL_BUF_SIZE };
+        unsafe { (*destination).buf[idx] = tmp[i] };
     }
-    ch.len += to_write;
+    unsafe { (*destination).len += to_write };
     unlock_kernel();
     syscall::SyscallResult {
         value: to_write as u64,
@@ -6780,22 +7001,32 @@ fn channel_receive(handle: u64, buffer: u64, length: u64, _flags: u64) -> syscal
         return syscall_error(syscall::EBADF);
     }
     lock_kernel();
-    let ch = unsafe { &mut CHANNELS[slot] };
-    if !ch.used {
+    let channels = unsafe { core::ptr::addr_of_mut!(CHANNELS).cast::<ChannelSlot>() };
+    let endpoint = unsafe { channels.add(slot) };
+    if !unsafe { (*endpoint).used } {
         unlock_kernel();
         return syscall_error(syscall::EBADF);
     }
-    if ch.len == 0 {
+    if unsafe { (*endpoint).len == 0 } {
+        let peer = unsafe { (*endpoint).peer };
+        let peer_open = peer < MAX_CHANNELS && unsafe { (*channels.add(peer)).used };
         unlock_kernel();
-        return syscall::SyscallResult { value: 0, error: 0 };
+        return if peer_open {
+            syscall_error(syscall::EAGAIN)
+        } else {
+            syscall::SyscallResult { value: 0, error: 0 }
+        };
     }
-    let to_read = core::cmp::min(len, ch.len);
+    let to_read = core::cmp::min(len, unsafe { (*endpoint).len });
     let mut tmp = [0u8; CHANNEL_BUF_SIZE];
     for i in 0..to_read {
-        tmp[i] = ch.buf[(ch.head + i) % CHANNEL_BUF_SIZE];
+        let idx = unsafe { ((*endpoint).head + i) % CHANNEL_BUF_SIZE };
+        tmp[i] = unsafe { (*endpoint).buf[idx] };
     }
-    ch.head = (ch.head + to_read) % CHANNEL_BUF_SIZE;
-    ch.len -= to_read;
+    unsafe {
+        (*endpoint).head = ((*endpoint).head + to_read) % CHANNEL_BUF_SIZE;
+        (*endpoint).len -= to_read;
+    }
     unlock_kernel();
     unsafe {
         core::ptr::copy_nonoverlapping(tmp.as_ptr(), buffer as *mut u8, to_read);
@@ -7064,6 +7295,23 @@ fn init_fs() {
             return;
         };
         FS_FILES[exit_index].size = exit_size;
+
+        let Some(ipc_index) = fs_create(b"/bin/ipc-test", false) else {
+            return;
+        };
+        let ipc_code = core::slice::from_raw_parts(
+            core::ptr::addr_of!(ipc_test_start),
+            core::ptr::addr_of!(ipc_test_end) as usize
+                - core::ptr::addr_of!(ipc_test_start) as usize,
+        );
+        let Some(ipc_size) = elf::build_embedded_executable(
+            &mut FS_FILES[ipc_index].data,
+            ipc_code,
+            USER_CODE_BASE,
+        ) else {
+            return;
+        };
+        FS_FILES[ipc_index].size = ipc_size;
         FS_INIT = true;
     }
 }
@@ -7610,6 +7858,7 @@ fn sys_spawn(path_ptr: u64, path_len: u64, _argv_ptr: u64, _flags: u64) -> sysca
             user_fault_test: false,
             fault_survivor_test: false,
             init_process: false,
+            ipc_test_process: false,
             wait_pid: 0,
             wait_status_ptr: 0,
             waited: false,
