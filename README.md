@@ -14,12 +14,12 @@ without losing the existing QEMU-testable shell.
   M1 app-execution foundations (spawn/exec/wait/exit-to-kernel resume path),
   the M6 boot init and userspace launcher, and M7 cooperative kernel-thread
   foundations plus M8 message-channel and semaphore primitives and M9 heap
-  allocation tracking and virtual-memory map/unmap operations, plus M10
-  ATA disk-backed RAMFS snapshots.
+  allocation tracking and virtual-memory map/unmap operations, plus
+  experimental primary-channel ATA PIO detection and read-only NTFS access.
 - **Not yet a full app-capable OS**: running Paint/Calculator-style or
   third-party apps smoothly still requires major layers: preemptive and
-  user-managed threads, per-process FPU/SIMD state, SMP scheduling, userspace
-  libc/SDK/toolchain, persistent filesystem/storage drivers, richer
+  user-managed threads, SMP scheduling, userspace libc/SDK/toolchain,
+  persistent filesystem/storage drivers, richer
   device/input/graphics drivers, windowing/compositor/UI toolkit, IPC/services,
   packaging, and security hardening. M3 provides private process address spaces
   and M4 adds timer-driven process preemption.
@@ -28,8 +28,8 @@ without losing the existing QEMU-testable shell.
   self-tests verify M3 private mappings/cooperative switching, M4 preemptive
   ring-3 switching, M5 user-fault isolation, M6 init launching a userspace ELF,
   M7 process lifecycle and cooperative kernel-thread switching, and M8 IPC
-  channel/semaphore behavior, M9 heap/page lifecycle checks, and M10 persistent
-  RAMFS snapshots across QEMU boots; an interactive shell and a stable OS are
+  channel/semaphore behavior, M9 heap/page lifecycle checks, and a preliminary
+  M10 read-only NTFS mount in QEMU; an interactive shell and a stable OS are
   still outstanding.
 
 ## Freestanding syscall ABI
@@ -119,7 +119,8 @@ context and returns to its round-robin run loop. Resumption restores the
 registers and returns to the interrupted user instruction. Timer interrupts
 with no competing runnable process, and interrupts taken in kernel mode, return
 normally without switching tasks. FPU/SIMD state and SMP scheduling are not
-implemented yet.
+part of M4; M11 adds user-process FPU/SIMD state below, while SMP scheduling
+remains unimplemented.
 
 The QEMU boot self-test runs two user tasks that spin without yielding, verify
 their register state after timer-driven switches, and exit. It reports
@@ -141,9 +142,8 @@ The QEMU boot self-test triggers a page fault in one user process, verifies its
 fault exit status, and then verifies a sibling process can exit successfully.
 It reports `M5 user fault isolation: PASS` only when both outcomes are
 successful and exactly one user fault was handled. Cooperative kernel-thread
-foundations are added in M7; preemptive thread scheduling, FPU/SIMD state
-management, SMP scheduling, and an interactive userspace launcher remain
-unfinished.
+foundations are added in M7; preemptive thread scheduling, SMP scheduling, and
+an interactive userspace launcher remain unfinished.
 
 ## M6 init process and userspace launcher (complete)
 
@@ -173,7 +173,7 @@ yield repeatedly and complete. QEMU reports `M7 process lifecycle: PASS` and
 
 Kernel threads are currently cooperative and internal to the kernel; there is
 no user-facing thread API, timer preemption for kernel threads, FPU/SIMD context
-management, or SMP scheduling.
+management for kernel threads, or SMP scheduling.
 
 ## M8 IPC and synchronization primitives (complete)
 
@@ -205,23 +205,49 @@ allocation bookkeeping. QEMU reports `M9 virtual memory: PASS` only when these
 checks succeed. This does not yet provide demand paging, guard pages, or
 per-mapping protection controls.
 
-## M10 AlphaFS custom storage (in progress)
+## M10 NTFS root filesystem (in progress)
 
-The freestanding kernel probes the primary IDE slave with ATA PIO. Its native
-AlphaFS format is not NTFS and is not compatible with Windows filesystems.
-Userspace persists RAMFS by calling `FileFlush`; AlphaFS writes a compact,
-checksummed snapshot to the inactive slot, invalidates the slot before reuse,
-and publishes the new generation header last. On boot it validates both slots
-and mounts the newest valid generation. Version-1 snapshots are read and
-migrated to the current format when next flushed. Unknown or invalid on-disk
-data is rejected rather than automatically formatted.
+The freestanding kernel probes the primary IDE master and slave with ATA PIO.
+It detects NTFS candidates on raw volumes and MBR/GPT partitions;
+GPT header and partition-array checksums and partition bounds are validated.
+The experimental NTFS adapter can mount a clean volume read-only and expose
+selected metadata, directory, file-read, and ELF-loading paths. When NTFS is
+mounted, normal file and executable lookups use NTFS and missing paths do not
+fall through to `FS_FILES`; embedded boot-test programs remain kernel-resident.
+NTFS ELF files are read in chunks with fallible allocation, but are still
+limited by the fixed 8 MiB kernel heap; the volume bitmap also retains its
+current size cap.
+The QEMU read-only test checks this no-fallback behavior and verifies file
+creation is rejected with `EROFS`. The disposable fixture has no `/sbin/init`,
+so it does not validate booting a userspace system from NTFS.
+Nonzero `$VOLUME_INFORMATION` flags are refused. NTFS writes and journal
+recovery are not implemented, and hibernation detection is incomplete, so the
+kernel deliberately refuses modifications and skips its persistent-write
+self-test when NTFS is mounted. Some filesystem-space queries are unsupported.
+AHCI and NVMe are also unsupported. M10 is incomplete: do not use this kernel
+for daily storage or to modify valuable NTFS disks.
 
-The current RAMFS limits are 64 entries, 8 KiB per file, and 64 bytes per
-stored path. AlphaFS occupies the raw primary-slave disk starting at LBA 0;
-it does not parse partitions or expose the disk to Windows. Use only a
-dedicated blank test disk because formatting/writing AlphaFS can overwrite
-existing partition metadata and file contents. The QEMU test exercises an
-8 KiB persistent file and more than 16 entries across a reboot.
+The current ATA PIO driver expects legacy IDE ports; use QEMU's `pc` machine
+model (`-machine pc`) for primary-channel disk testing. The preliminary
+read-only mount was tested with a disposable NTFS image made by the candidate
+driver's formatter; this is not independent Windows interoperability testing.
+
+Run the host-side partition validation tests from the repository root:
+
+```powershell
+rustc --edition=2024 --test .\kernel-freestanding\tests\partition_validation.rs -o .\kernel-freestanding\target\partition-validation.exe
+.\kernel-freestanding\target\partition-validation.exe
+```
+
+## M11 user-process FPU/SIMD state (partial)
+
+The kernel initializes x87/SSE support and keeps an aligned FXSAVE state image
+per user process. State is saved and restored across system calls, user
+exceptions, and timer preemption; newly started processes receive the default
+x87/MXCSR state. A QEMU boot test checks separate x87 and XMM0 values while
+two user processes are timer-preempted and reports
+`M11 FPU/SIMD state: PASS` when both values survive. Kernel-thread FPU/SIMD
+state and SMP scheduling are not implemented, so M11 is not complete.
 
 Run the focused ELF validation tests from the repository root:
 
@@ -313,7 +339,7 @@ kernel/
   src/video.rs                Framebuffer drawing helpers
 kernel-freestanding/
   src/main.rs                 Freestanding kernel, syscall dispatch, M1 exec path
-  src/storage.rs              ATA PIO primary-slave block-device driver
+  src/storage.rs              ATA PIO primary-channel block-device driver
   src/keyboard.rs             PS/2 keyboard/input queue
   linker-x86_64.ld            x86-64 kernel ELF linker layout
   syscall-abi/                Shared syscall ABI IDs/metadata/tests

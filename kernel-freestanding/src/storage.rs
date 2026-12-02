@@ -9,6 +9,7 @@ const ATA_LBA_HIGH: u16 = 0x1F5;
 const ATA_DRIVE: u16 = 0x1F6;
 const ATA_STATUS_COMMAND: u16 = 0x1F7;
 const ATA_ALT_STATUS: u16 = 0x3F6;
+const ATA_PRIMARY_MASTER: u8 = 0x00;
 const ATA_PRIMARY_SLAVE: u8 = 0x10;
 const ATA_STATUS_ERROR: u8 = 1;
 const ATA_STATUS_DEVICE_FAULT: u8 = 1 << 5;
@@ -22,6 +23,7 @@ const DEVICE_ABSENT: u8 = 2;
 
 static DEVICE_STATE: AtomicU8 = AtomicU8::new(DEVICE_UNKNOWN);
 static DEVICE_SECTORS: AtomicU64 = AtomicU64::new(0);
+static DEVICE_DRIVE: AtomicU8 = AtomicU8::new(ATA_PRIMARY_MASTER);
 
 pub fn initialize() -> Option<u64> {
     match DEVICE_STATE.load(Ordering::Acquire) {
@@ -30,8 +32,15 @@ pub fn initialize() -> Option<u64> {
         _ => {}
     }
 
-    let sectors = unsafe { identify_primary_slave() };
-    if let Some(sectors) = sectors.filter(|&sectors| sectors != 0) {
+    let mut device = None;
+    for drive in [ATA_PRIMARY_MASTER, ATA_PRIMARY_SLAVE] {
+        if let Some(sectors) = unsafe { identify_drive(drive) }.filter(|&sectors| sectors != 0) {
+            device = Some((drive, sectors));
+            break;
+        }
+    }
+    if let Some((drive, sectors)) = device {
+        DEVICE_DRIVE.store(drive, Ordering::Relaxed);
         DEVICE_SECTORS.store(sectors, Ordering::Relaxed);
         DEVICE_STATE.store(DEVICE_READY, Ordering::Release);
         Some(sectors)
@@ -48,12 +57,12 @@ pub fn read_sector(lba: u64, buffer: &mut [u8; 512]) -> bool {
     let Ok(lba) = u32::try_from(lba) else {
         return false;
     };
-    if u64::from(lba) >= sectors {
+    if lba >= (1 << 28) || u64::from(lba) >= sectors {
         return false;
     }
 
     unsafe {
-        select_lba(lba);
+        select_lba(lba, DEVICE_DRIVE.load(Ordering::Relaxed));
         if !wait_ready(false) {
             return false;
         }
@@ -80,12 +89,12 @@ pub fn write_sector(lba: u64, buffer: &[u8; 512]) -> bool {
     let Ok(lba) = u32::try_from(lba) else {
         return false;
     };
-    if u64::from(lba) >= sectors {
+    if lba >= (1 << 28) || u64::from(lba) >= sectors {
         return false;
     }
 
     unsafe {
-        select_lba(lba);
+        select_lba(lba, DEVICE_DRIVE.load(Ordering::Relaxed));
         if !wait_ready(false) {
             return false;
         }
@@ -108,9 +117,15 @@ pub fn write_sector(lba: u64, buffer: &[u8; 512]) -> bool {
     }
 }
 
-unsafe fn identify_primary_slave() -> Option<u64> {
+pub fn find_ntfs_partition() -> Result<Option<crate::partition::Partition>, crate::partition::Error>
+{
+    let sectors = initialize().ok_or(crate::partition::Error::ReadFailure)?;
+    crate::partition::find_ntfs_partition(sectors, read_sector)
+}
+
+unsafe fn identify_drive(drive: u8) -> Option<u64> {
     unsafe {
-        write_register(ATA_DRIVE, 0xA0 | ATA_PRIMARY_SLAVE);
+        write_register(ATA_DRIVE, 0xA0 | drive);
         delay_400ns();
         write_register(ATA_SECTOR_COUNT, 0);
         write_register(ATA_LBA_LOW, 0);
@@ -141,11 +156,11 @@ unsafe fn identify_primary_slave() -> Option<u64> {
     }
 }
 
-unsafe fn select_lba(lba: u32) {
+unsafe fn select_lba(lba: u32, drive: u8) {
     unsafe {
         write_register(
             ATA_DRIVE,
-            0xE0 | ATA_PRIMARY_SLAVE | ((lba >> 24) as u8 & 0x0F),
+            0xE0 | drive | ((lba >> 24) as u8 & 0x0F),
         );
         delay_400ns();
     }

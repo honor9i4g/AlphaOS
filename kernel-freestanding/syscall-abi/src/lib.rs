@@ -27,6 +27,7 @@ pub const EFAULT: u64 = 14;
 pub const EEXIST: u64 = 17;
 pub const ENOTEMPTY: u64 = 39;
 pub const ENODEV: u64 = 19;
+pub const EROFS: u64 = 30;
 pub const ENOTDIR: u64 = 20;
 pub const EISDIR: u64 = 21;
 pub const EINVAL: u64 = 22;

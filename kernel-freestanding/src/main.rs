@@ -1,6 +1,8 @@
 ﻿#![no_main]
 #![no_std]
 
+extern crate alloc;
+
 #[path = "../../kernel/src/font.rs"]
 #[allow(dead_code, unsafe_op_in_unsafe_fn)]
 mod font;
@@ -8,12 +10,15 @@ mod elf;
 mod input;
 mod interrupts;
 mod keyboard;
+mod partition;
 mod ps2;
 mod storage;
+mod ntfs;
 
 use alphaos_syscall_abi as syscall;
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use linked_list_allocator::LockedHeap;
 use limine::BaseRevision;
 use limine::framebuffer::MemoryModel;
 use limine::memory_map::EntryType;
@@ -51,6 +56,15 @@ const USER_STACK_TOP: u64 = USER_STACK_BASE + 4 * PAGE_SIZE;
 const USER_ADDRESS_LIMIT: u64 = 0x0000_8000_0000_0000;
 const USER_INPUT_TARGET: u64 = 1;
 const USER_FAULT_EXIT_STATUS_BASE: u64 = 0x100;
+const KERNEL_HEAP_SIZE: usize = 8 * 1024 * 1024;
+
+#[repr(C, align(4096))]
+struct KernelHeap([u8; KERNEL_HEAP_SIZE]);
+
+static mut KERNEL_HEAP: KernelHeap = KernelHeap([0; KERNEL_HEAP_SIZE]);
+
+#[global_allocator]
+static KERNEL_ALLOCATOR: LockedHeap = LockedHeap::empty();
 
 #[repr(C, align(16))]
 struct KernelSyscallStack([u8; 16 * 1024]);
@@ -76,6 +90,9 @@ static mut KERNEL_RESUME_RSP: u64 = 0;
 #[used]
 #[unsafe(no_mangle)]
 static mut KERNEL_RESUME_CR3: u64 = 0;
+#[used]
+#[unsafe(no_mangle)]
+static mut CURRENT_FPU_STATE_PTR: u64 = 0;
 static mut SYSCALL_CONSOLE: *mut Console = core::ptr::null_mut();
 static mut HHDM_OFFSET: u64 = 0;
 static PAGE_FREE_HEAD: AtomicU64 = AtomicU64::new(0);
@@ -224,6 +241,9 @@ struct OpenFile {
     fs_index: usize,
     offset: usize,
     flags: u32,
+    is_ntfs: bool,
+    path: [u8; 64],
+    path_len: usize,
 }
 
 impl OpenFile {
@@ -233,6 +253,9 @@ impl OpenFile {
             fs_index: 0,
             offset: 0,
             flags: 0,
+            is_ntfs: false,
+            path: [0; 64],
+            path_len: 0,
         }
     }
 }
@@ -316,10 +339,21 @@ impl UserContext {
     }
 }
 
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct FpuState([u8; 512]);
+
+impl FpuState {
+    const fn empty() -> Self {
+        Self([0; 512])
+    }
+}
+
 #[derive(Clone, Copy)]
 enum BootSelfTest {
     CooperativeScheduler,
     TimerPreemption,
+    FpuState,
     UserFaultIsolation,
 }
 
@@ -339,6 +373,7 @@ struct SpawnedProc {
     context_valid: bool,
     scheduler_test: bool,
     preemption_test: bool,
+    fpu_test: bool,
     user_fault_test: bool,
     fault_survivor_test: bool,
     init_process: bool,
@@ -367,6 +402,7 @@ impl SpawnedProc {
             context_valid: false,
             scheduler_test: false,
             preemption_test: false,
+            fpu_test: false,
             user_fault_test: false,
             fault_survivor_test: false,
             init_process: false,
@@ -417,6 +453,9 @@ static mut KERNEL_THREADS: [KernelThread; MAX_KERNEL_THREADS] =
 static mut STORAGE_BUFFER: [u8; STORAGE_MAX_PAYLOAD_SIZE] = [0; STORAGE_MAX_PAYLOAD_SIZE];
 static mut KERNEL_THREAD_STACKS: [KernelThreadStack; MAX_KERNEL_THREADS] =
     [const { KernelThreadStack([0; KERNEL_THREAD_STACK_SIZE]) }; MAX_KERNEL_THREADS];
+static mut DEFAULT_FPU_STATE: FpuState = FpuState::empty();
+static mut USER_FPU_STATES: [FpuState; MAX_SPAWNED] =
+    [const { FpuState::empty() }; MAX_SPAWNED];
 static mut KERNEL_THREAD_CURRENT: usize = usize::MAX;
 static mut KERNEL_THREAD_SCHEDULER_RSP: u64 = 0;
 static mut SCHEDULER_CURSOR: usize = MAX_SPAWNED - 1;
@@ -430,6 +469,9 @@ static SCHEDULER_TEST_FAILURES: AtomicU64 = AtomicU64::new(0);
 static PREEMPTION_TEST_SWITCHES: AtomicU64 = AtomicU64::new(0);
 static PREEMPTION_TEST_EXITS: AtomicU64 = AtomicU64::new(0);
 static PREEMPTION_TEST_FAILURES: AtomicU64 = AtomicU64::new(0);
+static FPU_TEST_SWITCHES: AtomicU64 = AtomicU64::new(0);
+static FPU_TEST_EXITS: AtomicU64 = AtomicU64::new(0);
+static FPU_TEST_FAILURES: AtomicU64 = AtomicU64::new(0);
 static USER_FAULT_TEST_HANDLED: AtomicU64 = AtomicU64::new(0);
 static USER_FAULT_TEST_EXITS: AtomicU64 = AtomicU64::new(0);
 static USER_FAULT_TEST_FAILURES: AtomicU64 = AtomicU64::new(0);
@@ -578,6 +620,12 @@ static REQUESTS_END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
 global_asm!(
     ".global enter_user_mode",
     "enter_user_mode:",
+    "cli",
+    "mov rax, qword ptr [rip + CURRENT_FPU_STATE_PTR]",
+    "test rax, rax",
+    "jz .Lenter_user_fpu_ready",
+    "fxrstor64 [rax]",
+    ".Lenter_user_fpu_ready:",
     "mov ax, 0x1b",
     "mov ds, ax",
     "mov es, ax",
@@ -591,6 +639,7 @@ global_asm!(
     "iretq",
     ".global run_user_with_resume",
     "run_user_with_resume:",
+    "cli",
     "push rbx",
     "push rbp",
     "push r12",
@@ -604,6 +653,11 @@ global_asm!(
     "mov ax, 0x1b",
     "mov ds, ax",
     "mov es, ax",
+    "mov rax, qword ptr [rip + CURRENT_FPU_STATE_PTR]",
+    "test rax, rax",
+    "jz .Lrun_user_fpu_ready",
+    "fxrstor64 [rax]",
+    ".Lrun_user_fpu_ready:",
     "mov rax, rdi",
     "mov rbx, rsi",
     "push 0x1b",
@@ -629,6 +683,7 @@ global_asm!(
     "iretq",
     ".global resume_user_with_context",
     "resume_user_with_context:",
+    "cli",
     "push rbx",
     "push rbp",
     "push r12",
@@ -639,6 +694,11 @@ global_asm!(
     "mov rax, cr3",
     "mov qword ptr [rip + KERNEL_RESUME_CR3], rax",
     "mov cr3, rsi",
+    "mov rax, qword ptr [rip + CURRENT_FPU_STATE_PTR]",
+    "test rax, rax",
+    "jz .Lresume_user_fpu_ready",
+    "fxrstor64 [rax]",
+    ".Lresume_user_fpu_ready:",
     "mov rbx, rdi",
     "push 0x1b",
     "push qword ptr [rbx + 120]",
@@ -707,7 +767,13 @@ global_asm!(
     "mov qword ptr [rip + SYSCALL_USER_CONTEXT + 104], r14",
     "mov qword ptr [rip + SYSCALL_USER_CONTEXT + 112], r15",
     "mov qword ptr [rip + SYSCALL_USER_CONTEXT + 120], rsp",
+    "mov rax, qword ptr [rip + CURRENT_FPU_STATE_PTR]",
+    "test rax, rax",
+    "jz .Lsyscall_fpu_saved",
+    "fxsave64 [rax]",
+    ".Lsyscall_fpu_saved:",
     "mov rsp, qword ptr [rip + SYSCALL_KERNEL_STACK_TOP]",
+    "mov rax, qword ptr [rip + SYSCALL_USER_CONTEXT]",
     "mov qword ptr [rip + SYSCALL_SAVED_RAX], rax",
     "mov ax, 0x10",
     "mov ds, ax",
@@ -734,6 +800,11 @@ global_asm!(
     "add rsp, 8",
     "mov qword ptr [rsp], rax",
     "mov qword ptr [rsp + 24], rdx",
+    "mov rax, qword ptr [rip + CURRENT_FPU_STATE_PTR]",
+    "test rax, rax",
+    "jz .Lsyscall_fpu_restored",
+    "fxrstor64 [rax]",
+    ".Lsyscall_fpu_restored:",
     "pop rax",
     "pop rdi",
     "pop rsi",
@@ -1438,6 +1509,116 @@ global_asm!(
     "m10_entry_payload: .ascii \"M10FILE!\"",
     ".global m10_storage_test_end",
     "m10_storage_test_end:",
+    ".global m10_ntfs_root_test_start",
+    "m10_ntfs_root_test_start:",
+    "sub rsp, 16",
+    "mov r15d, 45",
+    "lea rdi, [rip + m10_ramfs_only_path]",
+    "mov esi, 10",
+    "mov edx, 1",
+    "xor ecx, ecx",
+    "mov eax, 3",
+    "syscall",
+    "test rdx, rdx",
+    "jz .Lm10_ntfs_root_test_fail",
+    "cmp rdx, 2",
+    "jne .Lm10_ntfs_root_test_fail",
+    "lea rdi, [rip + m10_readonly_create_path]",
+    "mov esi, 19",
+    "mov edx, 14",
+    "xor ecx, ecx",
+    "mov eax, 3",
+    "syscall",
+    "test rdx, rdx",
+    "jz .Lm10_ntfs_root_test_fail",
+    "cmp rdx, 30",
+    "jne .Lm10_ntfs_root_test_fail",
+    "mov edi, 44",
+    "xor eax, eax",
+    "syscall",
+    ".Lm10_ntfs_root_test_fail:",
+    "mov edi, r15d",
+    "xor eax, eax",
+    "syscall",
+    "7: jmp 7b",
+    "m10_ramfs_only_path: .ascii \"/proc/info\"",
+    "m10_readonly_create_path: .ascii \"/m10-readonly-probe\"",
+    ".global m10_ntfs_root_test_end",
+    "m10_ntfs_root_test_end:",
+    ".global fpu_test_a_start",
+    "fpu_test_a_start:",
+    "sub rsp, 16",
+    "mov rax, 0x1122334455667788",
+    "movq xmm0, rax",
+    "fld1",
+    "mov ecx, 0x007fffff",
+    ".Lfpu_test_a_spin:",
+    "dec ecx",
+    "jnz .Lfpu_test_a_spin",
+    "movq rax, xmm0",
+    "mov rbx, 0x1122334455667788",
+    "cmp rax, rbx",
+    "jne .Lfpu_test_a_xmm_fail",
+    "fstp qword ptr [rsp]",
+    "mov rax, qword ptr [rsp]",
+    "mov rbx, 0x3ff0000000000000",
+    "cmp rax, rbx",
+    "jne .Lfpu_test_a_x87_fail",
+    "add rsp, 16",
+    "xor edi, edi",
+    "xor eax, eax",
+    "syscall",
+    "jmp .Lfpu_test_a_hang",
+    ".Lfpu_test_a_xmm_fail:",
+    "add rsp, 16",
+    "mov edi, 1",
+    "xor eax, eax",
+    "syscall",
+    "jmp .Lfpu_test_a_hang",
+    ".Lfpu_test_a_x87_fail:",
+    "add rsp, 16",
+    "mov edi, 2",
+    "xor eax, eax",
+    "syscall",
+    ".Lfpu_test_a_hang: jmp .Lfpu_test_a_hang",
+    ".global fpu_test_a_end",
+    "fpu_test_a_end:",
+    ".global fpu_test_b_start",
+    "fpu_test_b_start:",
+    "sub rsp, 16",
+    "mov rax, 0x8877665544332211",
+    "movq xmm0, rax",
+    "fldz",
+    "mov ecx, 0x007fffff",
+    ".Lfpu_test_b_spin:",
+    "dec ecx",
+    "jnz .Lfpu_test_b_spin",
+    "movq rax, xmm0",
+    "mov rbx, 0x8877665544332211",
+    "cmp rax, rbx",
+    "jne .Lfpu_test_b_xmm_fail",
+    "fstp qword ptr [rsp]",
+    "cmp qword ptr [rsp], 0",
+    "jne .Lfpu_test_b_x87_fail",
+    "add rsp, 16",
+    "xor edi, edi",
+    "xor eax, eax",
+    "syscall",
+    "jmp .Lfpu_test_b_hang",
+    ".Lfpu_test_b_xmm_fail:",
+    "add rsp, 16",
+    "mov edi, 3",
+    "xor eax, eax",
+    "syscall",
+    "jmp .Lfpu_test_b_hang",
+    ".Lfpu_test_b_x87_fail:",
+    "add rsp, 16",
+    "mov edi, 4",
+    "xor eax, eax",
+    "syscall",
+    ".Lfpu_test_b_hang: jmp .Lfpu_test_b_hang",
+    ".global fpu_test_b_end",
+    "fpu_test_b_end:",
     ".global fault_survivor_test_start",
     "fault_survivor_test_start:",
     "xor rdi, rdi",
@@ -1494,6 +1675,12 @@ unsafe extern "C" {
     static memory_test_end: u8;
     static m10_storage_test_start: u8;
     static m10_storage_test_end: u8;
+    static m10_ntfs_root_test_start: u8;
+    static m10_ntfs_root_test_end: u8;
+    static fpu_test_a_start: u8;
+    static fpu_test_a_end: u8;
+    static fpu_test_b_start: u8;
+    static fpu_test_b_end: u8;
     static fault_survivor_test_start: u8;
     static fault_survivor_test_end: u8;
 }
@@ -1504,6 +1691,12 @@ extern "C" fn kmain() -> ! {
         halt();
     }
     if !initialize_page_allocator() {
+        halt();
+    }
+    if !initialize_kernel_heap() {
+        halt();
+    }
+    if !initialize_fpu_support() {
         halt();
     }
     if cpu_supports_nx() {
@@ -1647,6 +1840,10 @@ extern "C" fn kernel_run_loop() {
             EXITED.store(0, Ordering::Relaxed);
             EXIT_STATUS.store(0, Ordering::Relaxed);
             USER_HEAP_NEXT.store(process.heap_next, Ordering::Release);
+            if !process.context_valid {
+                reset_user_fpu_state(slot);
+            }
+            select_user_fpu_state(slot);
             configure_syscall_entry();
             unsafe {
                 if process.context_valid {
@@ -1658,6 +1855,7 @@ extern "C" fn kernel_run_loop() {
                         process.address_space_root,
                     );
                 }
+                CURRENT_FPU_STATE_PTR = 0;
             }
             let exit_code = EXIT_STATUS.load(Ordering::Relaxed);
             lock_kernel();
@@ -1665,6 +1863,7 @@ extern "C" fn kernel_run_loop() {
             let mut root_to_free = 0;
             let mut self_test_finished = false;
             let mut preemption_test_finished = false;
+            let mut fpu_test_finished = false;
             let mut user_fault_test_finished = false;
             let mut fault_survivor_test_finished = false;
             let mut init_process_finished = false;
@@ -1728,6 +1927,10 @@ extern "C" fn kernel_run_loop() {
                     if proc.preemption_test && proc.exited {
                         proc.preemption_test = false;
                         preemption_test_finished = true;
+                    }
+                    if proc.fpu_test && proc.exited {
+                        proc.fpu_test = false;
+                        fpu_test_finished = true;
                     }
                     if proc.user_fault_test && proc.exited {
                         proc.user_fault_test = false;
@@ -1819,6 +2022,33 @@ extern "C" fn kernel_run_loop() {
                     let passed = PREEMPTION_TEST_FAILURES.load(Ordering::Acquire) == 0
                         && PREEMPTION_TEST_SWITCHES.load(Ordering::Acquire) >= 2;
                     draw_preemption_test_status(passed);
+                    if !queue_boot_self_test(BootSelfTest::FpuState) {
+                        draw_fpu_state_status(false);
+                    }
+                }
+            }
+            if fpu_test_finished {
+                debug_write("M11 FPU/SIMD task exit code: ");
+                debug_write_decimal(exit_code);
+                debug_write("\n");
+                if exit_code != 0 {
+                    FPU_TEST_FAILURES.fetch_add(1, Ordering::Relaxed);
+                }
+                lock_kernel();
+                unsafe {
+                    let proc = &mut *core::ptr::addr_of_mut!(SPAWNED[slot]);
+                    if proc.used && proc.pid == process.pid {
+                        *proc = SpawnedProc::empty();
+                        PROC_NAMES[slot] = [0; MAX_PROC_NAME];
+                        PROC_NAME_LENS[slot] = 0;
+                    }
+                }
+                unlock_kernel();
+                let completed = FPU_TEST_EXITS.fetch_add(1, Ordering::AcqRel) + 1;
+                if completed == 2 {
+                    let passed = FPU_TEST_FAILURES.load(Ordering::Acquire) == 0
+                        && FPU_TEST_SWITCHES.load(Ordering::Acquire) >= 2;
+                    draw_fpu_state_status(passed);
                     if !queue_boot_self_test(BootSelfTest::UserFaultIsolation) {
                         draw_user_fault_test_status(false);
                     }
@@ -1847,7 +2077,16 @@ extern "C" fn kernel_run_loop() {
                         && USER_FAULT_TEST_HANDLED.load(Ordering::Acquire) == 1;
                     draw_user_fault_test_status(passed);
                     if !queue_init_process() {
-                        draw_init_launcher_status(false);
+                        if ntfs::is_mounted() {
+                            debug_write("M10 NTFS root: /sbin/init not found\n");
+                            debug_write("M7 lifecycle test skipped; no NTFS init to launch\n");
+                            draw_kernel_thread_status(run_kernel_thread_self_test());
+                            if !queue_ipc_self_test() {
+                                draw_ipc_test_status(false);
+                            }
+                        } else {
+                            draw_init_launcher_status(false);
+                        }
                     }
                 }
             }
@@ -1909,9 +2148,7 @@ extern "C" fn kernel_run_loop() {
                     }
                 } else {
                     draw_memory_test_status(MEMORY_TEST_FAILURES.load(Ordering::Acquire) == 0);
-                    if !queue_storage_self_test() {
-                        draw_storage_test_status(1);
-                    }
+                    start_storage_self_test();
                 }
             }
             if storage_test_finished {
@@ -2003,6 +2240,39 @@ fn draw_preemption_test_status(passed: bool) {
         console.pixel_format,
         Console::LEFT,
         88,
+        text,
+        red,
+        green,
+        0x40,
+    );
+}
+
+fn draw_fpu_state_status(passed: bool) {
+    let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
+    if console.is_null() {
+        return;
+    }
+    let console = unsafe { &*console };
+    let (text, red, green) = if passed {
+        ("M11 FPU/SIMD state: PASS", 0x40, 0xFF)
+    } else {
+        ("M11 FPU/SIMD state: FAIL", 0xFF, 0x40)
+    };
+    debug_write(text);
+    debug_write("\n");
+    debug_write("M11 FPU/SIMD timer switches: ");
+    debug_write_decimal(FPU_TEST_SWITCHES.load(Ordering::Acquire));
+    debug_write(", failed tasks: ");
+    debug_write_decimal(FPU_TEST_FAILURES.load(Ordering::Acquire));
+    debug_write("\n");
+    draw_text(
+        console.address,
+        console.width,
+        console.height,
+        console.pitch,
+        console.pixel_format,
+        Console::LEFT,
+        120,
         text,
         red,
         green,
@@ -2199,11 +2469,18 @@ fn draw_storage_test_status(exit_code: u64) {
         12 => ("M10 storage: OUT OF MEMORY", 0xFF, 0x40),
         14 => ("M10 storage: BAD USER PATH", 0xFF, 0x40),
         28 => ("M10 storage: NO SPACE", 0xFF, 0x40),
+        40 => ("M10 storage: NTFS READ ONLY", 0xFF, 0xFF),
+        41 => ("M10 storage: NOT AVAILABLE", 0xFF, 0x40),
+        42 => ("M10 storage: VOLUME CORRUPT", 0xFF, 0x40),
+        43 => ("M10 storage: DISK TOO SMALL", 0xFF, 0x40),
+        44 => ("M10 NTFS root lookup: PASS", 0x40, 0xFF),
+        45 => ("M10 NTFS root lookup: FAIL", 0xFF, 0x40),
+        46 => ("M10 NTFS root lookup: TEST UNAVAILABLE", 0xFF, 0x40),
         _ => ("M10 storage: FAIL", 0xFF, 0x40),
     };
     debug_write(text);
     debug_write("\n");
-    debug_write("M10 storage exit code: ");
+    debug_write("M10 test exit code: ");
     debug_write_decimal(exit_code);
     debug_write("\n");
     draw_text(
@@ -2566,6 +2843,16 @@ fn channel(value: u8, size: u8, shift: u8) -> u32 {
     ((u32::from(value) * max + 127) / 255) << shift
 }
 
+fn initialize_kernel_heap() -> bool {
+    let heap_start = unsafe { core::ptr::addr_of_mut!(KERNEL_HEAP.0).cast::<u8>() };
+    unsafe {
+        KERNEL_ALLOCATOR
+            .lock()
+            .init(heap_start, KERNEL_HEAP_SIZE);
+    }
+    true
+}
+
 fn initialize_page_allocator() -> bool {
     let Some(hhdm) = HHDM_REQUEST.get_response() else {
         return false;
@@ -2785,6 +3072,60 @@ fn configure_syscall_entry() {
         write_msr(0xC000_0081, (0x10_u64 << 48) | (0x08_u64 << 32));
         write_msr(0xC000_0082, syscall_entry as *const () as usize as u64);
         write_msr(0xC000_0084, 0x700);
+    }
+}
+
+fn initialize_fpu_support() -> bool {
+    let features = core::arch::x86_64::__cpuid(1).edx;
+    let required = (1 << 24) | (1 << 25);
+    if features & required != required {
+        return false;
+    }
+
+    unsafe {
+        let mut cr0: u64;
+        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+        cr0 = (cr0 | (1 << 1) | (1 << 5)) & !((1 << 2) | (1 << 3));
+        asm!("mov cr0, {}", in(reg) cr0, options(nostack, preserves_flags));
+
+        let mut cr4: u64;
+        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+        cr4 |= (1 << 9) | (1 << 10);
+        asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
+
+        let default_mxcsr = 0x1F80_u32;
+        asm!(
+            "fninit",
+            "ldmxcsr [{mxcsr}]",
+            "fxsave64 [{state}]",
+            mxcsr = in(reg) &default_mxcsr,
+            state = in(reg) core::ptr::addr_of_mut!(DEFAULT_FPU_STATE),
+            options(nostack, preserves_flags)
+        );
+    }
+    true
+}
+
+fn reset_user_fpu_state(slot: usize) {
+    if slot >= MAX_SPAWNED {
+        halt();
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            core::ptr::addr_of!(DEFAULT_FPU_STATE),
+            core::ptr::addr_of_mut!(USER_FPU_STATES[slot]),
+            1,
+        );
+    }
+}
+
+fn select_user_fpu_state(slot: usize) {
+    if slot >= MAX_SPAWNED {
+        halt();
+    }
+    unsafe {
+        CURRENT_FPU_STATE_PTR =
+            core::ptr::addr_of_mut!(USER_FPU_STATES[slot]) as *mut FpuState as u64;
     }
 }
 
@@ -3080,9 +3421,37 @@ fn address_space_isolation_self_test() -> bool {
 
 fn load_user_elf(path: &[u8]) -> Result<(u64, u64), u64> {
     init_fs();
+    if ntfs::is_mounted() {
+        let path_text = core::str::from_utf8(path).map_err(|_| syscall::EINVAL)?;
+        match ntfs::metadata(path_text) {
+            Ok((size, is_dir)) => {
+                if is_dir {
+                    return Err(syscall::EISDIR);
+                }
+                let image = read_ntfs_file(path_text, size)?;
+                return load_user_elf_image(&image);
+            }
+            Err(viva_uefi_ntfs::NtfsError::NotFound) => return Err(syscall::ENOENT),
+            Err(error) => return Err(ntfs_errno(error)),
+        }
+    }
     let Some(idx) = fs_find(path) else { return Err(syscall::ENOENT); };
     let (size, data_ptr) = unsafe { (FS_FILES[idx].size, FS_FILES[idx].data.as_ptr()) };
     let image = unsafe { core::slice::from_raw_parts(data_ptr, size) };
+    load_user_elf_image(image)
+}
+
+fn load_embedded_test_elf(path: &[u8]) -> Result<(u64, u64), u64> {
+    init_fs();
+    let Some(idx) = fs_find(path) else {
+        return Err(syscall::ENOENT);
+    };
+    let (size, data_ptr) = unsafe { (FS_FILES[idx].size, FS_FILES[idx].data.as_ptr()) };
+    let image = unsafe { core::slice::from_raw_parts(data_ptr, size) };
+    load_user_elf_image(image)
+}
+
+fn load_user_elf_image(image: &[u8]) -> Result<(u64, u64), u64> {
     let plan = elf::validate_image(image, USER_CODE_BASE, USER_REGION_END).map_err(|error| {
         match error {
             elf::ValidationError::InvalidImage => syscall::ENOEXEC,
@@ -3240,6 +3609,16 @@ fn queue_boot_self_test(kind: BootSelfTest) -> bool {
             );
             [range, range]
         }
+        BootSelfTest::FpuState => [
+            (
+                core::ptr::addr_of!(fpu_test_a_start),
+                core::ptr::addr_of!(fpu_test_a_end),
+            ),
+            (
+                core::ptr::addr_of!(fpu_test_b_start),
+                core::ptr::addr_of!(fpu_test_b_end),
+            ),
+        ],
         BootSelfTest::UserFaultIsolation => [
             (
                 core::ptr::addr_of!(user_fault_test_start),
@@ -3287,6 +3666,7 @@ fn queue_boot_self_test(kind: BootSelfTest) -> bool {
     let names: [&[u8]; 2] = match kind {
         BootSelfTest::CooperativeScheduler => [b"m3-yield-a", b"m3-yield-b"],
         BootSelfTest::TimerPreemption => [b"m4-preempt-a", b"m4-preempt-b"],
+        BootSelfTest::FpuState => [b"m11-fpu-a", b"m11-fpu-b"],
         BootSelfTest::UserFaultIsolation => [b"m5-fault", b"m5-survivor"],
     };
     unsafe {
@@ -3308,6 +3688,7 @@ fn queue_boot_self_test(kind: BootSelfTest) -> bool {
                 context_valid: false,
                 scheduler_test: matches!(kind, BootSelfTest::CooperativeScheduler),
                 preemption_test: matches!(kind, BootSelfTest::TimerPreemption),
+                fpu_test: matches!(kind, BootSelfTest::FpuState),
                 user_fault_test: matches!(kind, BootSelfTest::UserFaultIsolation)
                     && index == 0,
                 fault_survivor_test: matches!(kind, BootSelfTest::UserFaultIsolation)
@@ -3338,6 +3719,11 @@ fn queue_boot_self_test(kind: BootSelfTest) -> bool {
             PREEMPTION_TEST_SWITCHES.store(0, Ordering::Relaxed);
             PREEMPTION_TEST_EXITS.store(0, Ordering::Relaxed);
             PREEMPTION_TEST_FAILURES.store(0, Ordering::Relaxed);
+        }
+        BootSelfTest::FpuState => {
+            FPU_TEST_SWITCHES.store(0, Ordering::Relaxed);
+            FPU_TEST_EXITS.store(0, Ordering::Relaxed);
+            FPU_TEST_FAILURES.store(0, Ordering::Relaxed);
         }
         BootSelfTest::UserFaultIsolation => {
             USER_FAULT_TEST_HANDLED.store(0, Ordering::Relaxed);
@@ -3382,6 +3768,7 @@ fn queue_init_process() -> bool {
             context_valid: false,
             scheduler_test: false,
             preemption_test: false,
+            fpu_test: false,
             user_fault_test: false,
             fault_survivor_test: false,
             init_process: true,
@@ -3403,7 +3790,7 @@ fn queue_init_process() -> bool {
 }
 
 fn queue_ipc_self_test() -> bool {
-    let (entry, address_space_root) = match load_user_elf(b"/bin/ipc-test") {
+    let (entry, address_space_root) = match load_embedded_test_elf(b"/bin/ipc-test") {
         Ok(program) => program,
         Err(_) => return false,
     };
@@ -3435,6 +3822,7 @@ fn queue_ipc_self_test() -> bool {
             context_valid: false,
             scheduler_test: false,
             preemption_test: false,
+            fpu_test: false,
             user_fault_test: false,
             fault_survivor_test: false,
             init_process: false,
@@ -3456,7 +3844,7 @@ fn queue_ipc_self_test() -> bool {
 }
 
 fn queue_memory_self_test() -> bool {
-    let (entry, address_space_root) = match load_user_elf(b"/bin/memory-test") {
+    let (entry, address_space_root) = match load_embedded_test_elf(b"/bin/memory-test") {
         Ok(program) => program,
         Err(_) => return false,
     };
@@ -3488,6 +3876,7 @@ fn queue_memory_self_test() -> bool {
             context_valid: false,
             scheduler_test: false,
             preemption_test: false,
+            fpu_test: false,
             user_fault_test: false,
             fault_survivor_test: false,
             init_process: false,
@@ -3509,7 +3898,12 @@ fn queue_memory_self_test() -> bool {
 }
 
 fn queue_storage_self_test() -> bool {
-    let (entry, address_space_root) = match load_user_elf(b"/bin/storage-test") {
+    let test_path: &[u8] = if ntfs::is_mounted() {
+        b"/bin/ntfs-root-test"
+    } else {
+        b"/bin/storage-test"
+    };
+    let (entry, address_space_root) = match load_embedded_test_elf(test_path) {
         Ok(program) => program,
         Err(_) => return false,
     };
@@ -3541,6 +3935,7 @@ fn queue_storage_self_test() -> bool {
             context_valid: false,
             scheduler_test: false,
             preemption_test: false,
+            fpu_test: false,
             user_fault_test: false,
             fault_survivor_test: false,
             init_process: false,
@@ -3559,6 +3954,27 @@ fn queue_storage_self_test() -> bool {
     }
     unlock_kernel();
     true
+}
+
+fn start_storage_self_test() {
+    if ntfs::is_mounted() {
+        draw_storage_test_status(40);
+        if !queue_storage_self_test() {
+            draw_storage_test_status(46);
+        }
+        return;
+    }
+
+    match STORAGE_VOLUME_STATE.load(Ordering::Acquire) {
+        STORAGE_VOLUME_FRESH | STORAGE_VOLUME_MOUNTED => {
+            if !queue_storage_self_test() {
+                draw_storage_test_status(1);
+            }
+        }
+        STORAGE_VOLUME_TOO_SMALL => draw_storage_test_status(43),
+        STORAGE_VOLUME_CORRUPT => draw_storage_test_status(42),
+        _ => draw_storage_test_status(41),
+    }
 }
 
 fn run_kernel_thread_self_test() -> bool {
@@ -3815,7 +4231,20 @@ fn syscall_setcwd(path_ptr: u64, path_len: u64) -> SyscallResult {
     let resolved = resolve_path(path);
     let rlen = resolved_len(&resolved);
     if !(rlen == 1 && resolved[0] == b'/') {
-        match find_fs(&resolved, rlen) { Some(i) => { if !with_fs(|fs| fs[i].is_dir) { return syscall_error(syscall::ENOTDIR); } }, None => return syscall_error(syscall::ENOENT) }
+        if ntfs::is_mounted() {
+            match ntfs_metadata_for_path(&resolved[..rlen]) {
+                Ok(Some((_, true))) => {}
+                Ok(Some(_)) => return syscall_error(syscall::ENOTDIR),
+                Ok(None) => return syscall_error(syscall::ENOENT),
+                Err(error) => return syscall_error(error),
+            }
+        } else {
+            match find_fs(&resolved, rlen) {
+                Some(i) if with_fs(|fs| fs[i].is_dir) => {}
+                Some(_) => return syscall_error(syscall::ENOTDIR),
+                None => return syscall_error(syscall::ENOENT),
+            }
+        }
     }
     unsafe { let dst = core::ptr::addr_of_mut!(CWD_BUF).cast::<u8>();
         core::ptr::write_bytes(dst, 0, 128);
@@ -3825,6 +4254,7 @@ fn syscall_setcwd(path_ptr: u64, path_len: u64) -> SyscallResult {
 }
 
 fn syscall_mkdir(path_ptr: u64, path_len: u64) -> SyscallResult {
+    if let Some(error) = reject_ntfs_mutation() { return error; }
     let path = match user_read_path(path_ptr, path_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
     let resolved = resolve_path(path); let rlen = resolved_len(&resolved);
     if find_fs(&resolved, rlen).is_some() { return syscall_error(syscall::EEXIST); }
@@ -3838,6 +4268,7 @@ fn syscall_mkdir(path_ptr: u64, path_len: u64) -> SyscallResult {
 }
 
 fn syscall_rmdir(path_ptr: u64, path_len: u64) -> SyscallResult {
+    if let Some(error) = reject_ntfs_mutation() { return error; }
     let path = match user_read_path(path_ptr, path_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
     let resolved = resolve_path(path); let rlen = resolved_len(&resolved);
     if rlen == 1 && resolved[0] == b'/' { return syscall_error(syscall::EINVAL); }
@@ -3854,6 +4285,7 @@ fn syscall_rmdir(path_ptr: u64, path_len: u64) -> SyscallResult {
 }
 
 fn syscall_unlink(path_ptr: u64, path_len: u64) -> SyscallResult {
+    if let Some(error) = reject_ntfs_mutation() { return error; }
     let path = match user_read_path(path_ptr, path_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
     let resolved = resolve_path(path); let rlen = resolved_len(&resolved);
     let idx = match find_fs(&resolved, rlen) { Some(i)=>i, None=>return syscall_error(syscall::ENOENT) };
@@ -3864,6 +4296,7 @@ fn syscall_unlink(path_ptr: u64, path_len: u64) -> SyscallResult {
 }
 
 fn syscall_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> SyscallResult {
+    if let Some(error) = reject_ntfs_mutation() { return error; }
     let oldp = match user_read_path(old_ptr, old_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
     let newp = match user_read_path(new_ptr, new_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
     let oldr = resolve_path(oldp); let oldl = resolved_len(&oldr);
@@ -3876,7 +4309,9 @@ fn syscall_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> Sys
 
 fn syscall_truncate_handle(handle: u64, length: u64) -> SyscallResult {
     let Some(slot) = file_handle_slot(handle) else { return syscall_error(syscall::EBADF); };
-    let fi = unsafe { OPEN_FILES[slot].fs_index };
+    let open_file = unsafe { OPEN_FILES[slot] };
+    if open_file.is_ntfs { return syscall_error(syscall::EROFS); }
+    let fi = open_file.fs_index;
     if fi >= MAX_FS_FILES { return syscall_error(syscall::EBADF); }
     with_fs(|fs| {
         if !fs[fi].used || fs[fi].is_dir { return syscall_error(syscall::EINVAL); }
@@ -3907,7 +4342,12 @@ fn syscall_access(path_ptr: u64, path_len: u64, _mode: u64) -> SyscallResult {
     let path = match user_read_path(path_ptr, path_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
     let resolved = resolve_path(path); let rlen = resolved_len(&resolved);
     if rlen == 1 && resolved[0] == b'/' { return SyscallResult::success(0); }
-    match find_fs(&resolved, rlen) { Some(_) => SyscallResult::success(0), None => syscall_error(syscall::ENOENT) }
+    match ntfs_metadata_for_path(&resolved[..rlen]) {
+        Ok(Some(_)) => SyscallResult::success(0),
+        Ok(None) if find_fs(&resolved, rlen).is_some() => SyscallResult::success(0),
+        Ok(None) => syscall_error(syscall::ENOENT),
+        Err(error) => syscall_error(error),
+    }
 }
 
 fn syscall_fcntl(handle: u64, cmd: u64, arg: u64) -> SyscallResult {
@@ -4038,6 +4478,9 @@ fn syscall_set_env(key_ptr: u64, key_len: u64, val_ptr: u64, val_len: u64) -> Sy
 }
 
 fn syscall_statfs(_path_ptr: u64, info_ptr: u64) -> SyscallResult {
+    if ntfs::is_mounted() {
+        return syscall_error(syscall::ENOTSUP);
+    }
     if let Err(e) = validate_user_buffer(info_ptr, core::mem::size_of::<syscall::StatFsInfo>() as u64, true) { return syscall_error(e); }
     let mut used = 0u32;
     for i in 0..MAX_FS_FILES { unsafe { if FS_FILES[i].used { used += 1; } } }
@@ -4047,8 +4490,9 @@ fn syscall_statfs(_path_ptr: u64, info_ptr: u64) -> SyscallResult {
 }
 
 fn syscall_fsync(handle: u64) -> SyscallResult {
-    if file_handle_slot(handle).is_none() {
-        return syscall_error(syscall::EBADF);
+    let Some(slot) = file_handle_slot(handle) else { return syscall_error(syscall::EBADF); };
+    if unsafe { OPEN_FILES[slot].is_ntfs } {
+        return SyscallResult::success(0);
     }
     match storage_persist_fs() {
         Ok(()) => SyscallResult::success(0),
@@ -4276,7 +4720,20 @@ fn syscall_get_proc_name(pid: u64, buf_ptr: u64, buf_len: u64) -> SyscallResult 
 
 fn sys_stat_handle(handle: u64, stat_ptr: u64) -> syscall::SyscallResult {
     let Some(slot)=file_handle_slot(handle) else { return syscall_error(syscall::EBADF); };
-    let fi = unsafe { OPEN_FILES[slot].fs_index };
+    let open_file = unsafe { OPEN_FILES[slot] };
+    if open_file.is_ntfs {
+        let Ok(path) = core::str::from_utf8(&open_file.path[..open_file.path_len]) else {
+            return syscall_error(syscall::EINVAL);
+        };
+        let (size, is_dir) = match ntfs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) => return syscall_error(ntfs_errno(error)),
+        };
+        let st = syscall::FileStat { size, mode: if is_dir { 0o040755 } else { 0o100644 }, flags: 0 };
+        let bytes = unsafe { core::slice::from_raw_parts((&st as *const syscall::FileStat).cast::<u8>(), core::mem::size_of::<syscall::FileStat>()) };
+        return match sc_copy_to_user(stat_ptr, bytes.len() as u64, bytes) { Ok(_)=>syscall::SyscallResult::success(0), Err(e)=>syscall_error(e) };
+    }
+    let fi = open_file.fs_index;
     let (size,is_dir) = with_fs(|fs| if fi>=MAX_FS_FILES || !fs[fi].used { (0u64,false) } else { (fs[fi].size as u64, fs[fi].is_dir) });
     let st = syscall::FileStat { size, mode: if is_dir { 0o040755 } else { 0o100644 }, flags: 0 };
     let bytes = unsafe { core::slice::from_raw_parts((&st as *const syscall::FileStat).cast::<u8>(), core::mem::size_of::<syscall::FileStat>()) };
@@ -4365,6 +4822,9 @@ extern "C" fn scheduler_timer_preempt(
         process.ready = true;
         if process.preemption_test {
             PREEMPTION_TEST_SWITCHES.fetch_add(1, Ordering::Relaxed);
+        }
+        if process.fpu_test {
+            FPU_TEST_SWITCHES.fetch_add(1, Ordering::Relaxed);
         }
     }
     unlock_kernel();
@@ -4498,6 +4958,7 @@ fn syscall_exec(path_ptr: u64, path_len: u64, _argv_ptr: u64, _flags: u64) -> sy
             context_valid: false,
             scheduler_test: false,
             preemption_test: false,
+            fpu_test: false,
             user_fault_test: false,
             fault_survivor_test: false,
             init_process: false,
@@ -4569,6 +5030,7 @@ fn syscall_readat(handle: u64, offset: u64, buffer: u64, length: u64) -> syscall
     r
 }
 fn syscall_writeat(handle: u64, offset: u64, buffer: u64, length: u64) -> syscall::SyscallResult {
+    if let Some(error) = reject_ntfs_mutation() { return error; }
     let Some(slot)=file_handle_slot(handle) else { return syscall_error(syscall::EBADF); };
     let old = unsafe { OPEN_FILES[slot].offset };
     unsafe { OPEN_FILES[slot].offset = offset as usize; }
@@ -4577,6 +5039,7 @@ fn syscall_writeat(handle: u64, offset: u64, buffer: u64, length: u64) -> syscal
     r
 }
 fn syscall_file_truncate_path(path_ptr: u64, path_len: u64, length: u64) -> syscall::SyscallResult {
+    if let Some(error) = reject_ntfs_mutation() { return error; }
     let path = match user_read_path(path_ptr, path_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
     let resolved = resolve_path(path); let rlen = resolved_len(&resolved);
     let idx = match find_fs(&resolved, rlen) { Some(i)=>i, None=>return syscall_error(syscall::ENOENT) };
@@ -4591,6 +5054,22 @@ fn syscall_file_truncate_path(path_ptr: u64, path_len: u64, length: u64) -> sysc
 fn syscall_file_stat_path(path_ptr: u64, path_len: u64, stat_ptr: u64) -> syscall::SyscallResult {
     let path = match user_read_path(path_ptr, path_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
     let resolved = resolve_path(path); let rlen = resolved_len(&resolved);
+    match ntfs_metadata_for_path(&resolved[..rlen]) {
+        Ok(Some((size, is_dir))) => {
+            let st = syscall::FileStat {
+                size,
+                mode: if is_dir { 0o040755 } else { 0o100644 },
+                flags: 0,
+            };
+            let bytes = unsafe { core::slice::from_raw_parts((&st as *const syscall::FileStat).cast::<u8>(), core::mem::size_of::<syscall::FileStat>()) };
+            return match sc_copy_to_user(stat_ptr, bytes.len() as u64, bytes) {
+                Ok(_) => syscall::SyscallResult::success(0),
+                Err(e) => syscall_error(e),
+            };
+        }
+        Ok(None) => {}
+        Err(error) => return syscall_error(error),
+    }
     let idx = match find_fs(&resolved, rlen) { Some(i)=>i, None=>return syscall_error(syscall::ENOENT) };
     let (size,is_dir) = with_fs(|fs| (fs[idx].size as u64, fs[idx].is_dir));
     let st = syscall::FileStat { size, mode: if is_dir { 0o040755 } else { 0o100644 }, flags: 0 };
@@ -4598,6 +5077,7 @@ fn syscall_file_stat_path(path_ptr: u64, path_len: u64, stat_ptr: u64) -> syscal
     match sc_copy_to_user(stat_ptr, bytes.len() as u64, bytes) { Ok(_)=>syscall::SyscallResult::success(0), Err(e)=>syscall_error(e) }
 }
 fn syscall_symlink(target_ptr: u64, target_len: u64, link_ptr: u64, link_len: u64) -> syscall::SyscallResult {
+    if let Some(error) = reject_ntfs_mutation() { return error; }
     let target = match sc_read_user(target_ptr, target_len) { Ok(s)=>s, Err(e)=>return syscall_error(e) };
     let linkp = match user_read_path(link_ptr, link_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
     let resolved = resolve_path(linkp); let rlen = resolved_len(&resolved);
@@ -4635,6 +5115,7 @@ fn syscall_readlink(path_ptr: u64, path_len: u64, buf_ptr: u64, buf_len: u64) ->
     syscall_error(syscall::ENOENT)
 }
 fn syscall_link(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> syscall::SyscallResult {
+    if let Some(error) = reject_ntfs_mutation() { return error; }
     // simple copy-as-link in ramfs
     let oldp = match user_read_path(old_ptr, old_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
     let newp = match user_read_path(new_ptr, new_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
@@ -4654,6 +5135,7 @@ fn syscall_link(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> sysca
     })
 }
 fn syscall_chmod(path_ptr: u64, path_len: u64, mode: u64) -> syscall::SyscallResult {
+    if let Some(error) = reject_ntfs_mutation() { return error; }
     let path = match user_read_path(path_ptr, path_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
     let resolved = resolve_path(path); let rlen=resolved_len(&resolved);
     let idx = match find_fs(&resolved, rlen) { Some(i)=>i, None=>return syscall_error(syscall::ENOENT) };
@@ -4661,6 +5143,7 @@ fn syscall_chmod(path_ptr: u64, path_len: u64, mode: u64) -> syscall::SyscallRes
     syscall::SyscallResult::success(0)
 }
 fn syscall_chown(path_ptr: u64, path_len: u64, _uid: u64, _gid: u64) -> syscall::SyscallResult {
+    if let Some(error) = reject_ntfs_mutation() { return error; }
     let path = match user_read_path(path_ptr, path_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
     let resolved = resolve_path(path); let rlen=resolved_len(&resolved);
     if find_fs(&resolved, rlen).is_none() { return syscall_error(syscall::ENOENT); }
@@ -4678,11 +5161,43 @@ fn syscall_ttyname(handle: u64, buf_ptr: u64, buf_len: u64) -> syscall::SyscallR
     match sc_copy_cstr_to_user(buf_ptr, buf_len, b"/dev/console") { Ok(n)=>syscall::SyscallResult::success(n), Err(e)=>syscall_error(e) }
 }
 fn syscall_getdents(handle: u64, buf_ptr: u64, buf_len: u64) -> syscall::SyscallResult {
-    // iterate ramfs entries; handle ignored for simplicity, returns all entries
-    let _ = handle;
     let max = (buf_len as usize) / core::mem::size_of::<syscall::DirEntry>();
     if max == 0 { return syscall::SyscallResult::success(0); }
     if let Err(e)=validate_user_buffer(buf_ptr, (max*core::mem::size_of::<syscall::DirEntry>()) as u64, true){return syscall_error(e);}
+    if let Some(slot)=file_handle_slot(handle) {
+        let open_file=unsafe{OPEN_FILES[slot]};
+        if open_file.is_ntfs {
+            let path=match core::str::from_utf8(&open_file.path[..open_file.path_len]) {
+                Ok(path)=>path,
+                Err(_)=>return syscall_error(syscall::EINVAL),
+            };
+            let page=match ntfs::directory_page(path,open_file.offset,max.min(64)) {
+                Ok(entries)=>entries,
+                Err(error)=>return syscall_error(ntfs_errno(error)),
+            };
+            for (index,(name,is_dir,size)) in page.iter().enumerate() {
+                let name=name.as_bytes();
+                let name_len=name.len().min(64);
+                let mut entry=syscall::DirEntry {
+                    name_len:name_len as u32,
+                    entry_type:if *is_dir {2} else {1},
+                    size:*size,
+                    name:[0;64],
+                };
+                entry.name[..name_len].copy_from_slice(&name[..name_len]);
+                unsafe {
+                    core::ptr::write_unaligned(
+                        (buf_ptr as *mut syscall::DirEntry).add(index),
+                        entry,
+                    );
+                }
+            }
+            unsafe {
+                OPEN_FILES[slot].offset=open_file.offset.saturating_add(page.len());
+            }
+            return syscall::SyscallResult::success(page.len() as u64);
+        }
+    }
     let mut count=0usize;
     with_fs(|fs| {
         for i in 0..MAX_FS_FILES {
@@ -4703,6 +5218,7 @@ fn syscall_realpath(path_ptr: u64, path_len: u64, buf_ptr: u64, buf_len: u64) ->
     match sc_copy_cstr_to_user(buf_ptr, buf_len, &resolved[..rlen]) { Ok(n)=>syscall::SyscallResult::success(n), Err(e)=>syscall_error(e) }
 }
 fn syscall_copy_file(src_ptr: u64, src_len: u64, dst_ptr: u64, dst_len: u64) -> syscall::SyscallResult {
+    if let Some(error) = reject_ntfs_mutation() { return error; }
     let srcp = match user_read_path(src_ptr, src_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
     let dstp = match user_read_path(dst_ptr, dst_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
     let srcr=resolve_path(srcp); let srcl=resolved_len(&srcr);
@@ -4727,6 +5243,7 @@ fn syscall_copy_file(src_ptr: u64, src_len: u64, dst_ptr: u64, dst_len: u64) -> 
     })
 }
 fn syscall_mkfifo(path_ptr: u64, path_len: u64, _mode: u64) -> syscall::SyscallResult {
+    if let Some(error) = reject_ntfs_mutation() { return error; }
     let path = match user_read_path(path_ptr, path_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
     let resolved=resolve_path(path); let rlen=resolved_len(&resolved);
     if find_fs(&resolved,rlen).is_some() { return syscall_error(syscall::EEXIST); }
@@ -4954,19 +5471,80 @@ fn syscall_debug_read(buf_ptr: u64, buf_len: u64) -> syscall::SyscallResult { sy
 fn syscall_get_last_error() -> syscall::SyscallResult { syscall::SyscallResult::success(unsafe { *core::ptr::addr_of!(SC_LAST_ERROR) }) }
 
 fn sc_path_exists(arg0: u64, arg1: u64) -> syscall::SyscallResult {
-    let p=match user_read_path(arg0,arg1){Ok(p)=>p,Err(e)=>return syscall_error(e)}; let r=resolve_path(p); let l=resolved_len(&r); syscall::SyscallResult::success(if find_fs(&r,l).is_some(){1}else{0})
+    let path = match user_read_path(arg0, arg1) {
+        Ok(path) => path,
+        Err(error) => return syscall_error(error),
+    };
+    let resolved = resolve_path(path);
+    let length = resolved_len(&resolved);
+    if length == 1 && resolved[0] == b'/' {
+        return syscall::SyscallResult::success(1);
+    }
+    match ntfs_metadata_for_path(&resolved[..length]) {
+        Ok(Some(_)) => syscall::SyscallResult::success(1),
+        Ok(None) => syscall::SyscallResult::success(if find_fs(&resolved, length).is_some() {
+            1
+        } else {
+            0
+        }),
+        Err(syscall::ENOENT) => syscall::SyscallResult::success(0),
+        Err(error) => syscall_error(error),
+    }
 }
 
 fn sc_path_is_dir(arg0: u64, arg1: u64) -> syscall::SyscallResult {
-    let p=match user_read_path(arg0,arg1){Ok(p)=>p,Err(e)=>return syscall_error(e)}; let r=resolve_path(p); let l=resolved_len(&r); match find_fs(&r,l){Some(i)=>with_fs(|fs| syscall::SyscallResult::success(if fs[i].is_dir{1}else{0})),None=>syscall::SyscallResult::success(0)}
+    let path = match user_read_path(arg0, arg1) {
+        Ok(path) => path,
+        Err(error) => return syscall_error(error),
+    };
+    let resolved = resolve_path(path);
+    let length = resolved_len(&resolved);
+    if length == 1 && resolved[0] == b'/' {
+        return syscall::SyscallResult::success(1);
+    }
+    match ntfs_metadata_for_path(&resolved[..length]) {
+        Ok(Some((_, is_dir))) => syscall::SyscallResult::success(if is_dir { 1 } else { 0 }),
+        Ok(None) => match find_fs(&resolved, length) {
+            Some(index) => with_fs(|fs| {
+                syscall::SyscallResult::success(if fs[index].is_dir { 1 } else { 0 })
+            }),
+            None => syscall::SyscallResult::success(0),
+        },
+        Err(syscall::ENOENT) => syscall::SyscallResult::success(0),
+        Err(error) => syscall_error(error),
+    }
 }
 
 fn sc_path_is_file(arg0: u64, arg1: u64) -> syscall::SyscallResult {
-    let p=match user_read_path(arg0,arg1){Ok(p)=>p,Err(e)=>return syscall_error(e)}; let r=resolve_path(p); let l=resolved_len(&r); match find_fs(&r,l){Some(i)=>with_fs(|fs| syscall::SyscallResult::success(if !fs[i].is_dir{1}else{0})),None=>syscall::SyscallResult::success(0)}
+    let path = match user_read_path(arg0, arg1) {
+        Ok(path) => path,
+        Err(error) => return syscall_error(error),
+    };
+    let resolved = resolve_path(path);
+    let length = resolved_len(&resolved);
+    match ntfs_metadata_for_path(&resolved[..length]) {
+        Ok(Some((_, is_dir))) => syscall::SyscallResult::success(if is_dir { 0 } else { 1 }),
+        Ok(None) => match find_fs(&resolved, length) {
+            Some(index) => with_fs(|fs| {
+                syscall::SyscallResult::success(if fs[index].is_dir { 0 } else { 1 })
+            }),
+            None => syscall::SyscallResult::success(0),
+        },
+        Err(syscall::ENOENT) => syscall::SyscallResult::success(0),
+        Err(error) => syscall_error(error),
+    }
 }
 
 fn sc_file_size_path(arg0: u64, arg1: u64) -> syscall::SyscallResult {
-    let p=match user_read_path(arg0,arg1){Ok(p)=>p,Err(e)=>return syscall_error(e)}; let r=resolve_path(p); let l=resolved_len(&r); match find_fs(&r,l){Some(i)=>with_fs(|fs| if fs[i].is_dir{syscall_error(syscall::EINVAL)}else{syscall::SyscallResult::success(fs[i].size as u64)}),None=>syscall_error(syscall::ENOENT)}
+    let p=match user_read_path(arg0,arg1){Ok(p)=>p,Err(e)=>return syscall_error(e)};
+    let r=resolve_path(p); let l=resolved_len(&r);
+    match ntfs_metadata_for_path(&r[..l]) {
+        Ok(Some((_, true))) => return syscall_error(syscall::EINVAL),
+        Ok(Some((size, false))) => return syscall::SyscallResult::success(size),
+        Ok(None) => {}
+        Err(error) => return syscall_error(error),
+    }
+    match find_fs(&r,l){Some(i)=>with_fs(|fs| if fs[i].is_dir{syscall_error(syscall::EINVAL)}else{syscall::SyscallResult::success(fs[i].size as u64)}),None=>syscall_error(syscall::ENOENT)}
 }
 
 fn sc_file_delete_path(arg0: u64, arg1: u64) -> syscall::SyscallResult {
@@ -5014,7 +5592,22 @@ fn sc_file_tell(arg0: u64) -> syscall::SyscallResult {
 }
 
 fn sc_file_eof(arg0: u64) -> syscall::SyscallResult {
-    let Some(slot)=file_handle_slot(arg0) else {return syscall_error(syscall::EBADF)}; let fi=unsafe{OPEN_FILES[slot].fs_index}; let sz=with_fs(|fs| if fi<MAX_FS_FILES {fs[fi].size}else{0}); let off=unsafe{OPEN_FILES[slot].offset}; syscall::SyscallResult::success(if off>=sz{1}else{0})
+    let Some(slot)=file_handle_slot(arg0) else {return syscall_error(syscall::EBADF)};
+    let open_file=unsafe{OPEN_FILES[slot]};
+    let size=if open_file.is_ntfs {
+        let path=match core::str::from_utf8(&open_file.path[..open_file.path_len]) {
+            Ok(path)=>path,
+            Err(_)=>return syscall_error(syscall::EINVAL),
+        };
+        match ntfs::metadata(path) {
+            Ok((size,_))=>size,
+            Err(error)=>return syscall_error(ntfs_errno(error)),
+        }
+    } else {
+        let fi=open_file.fs_index;
+        with_fs(|fs| if fi<MAX_FS_FILES {fs[fi].size as u64}else{0})
+    };
+    syscall::SyscallResult::success(if open_file.offset as u64>=size{1}else{0})
 }
 
 fn sc_file_flush(arg0: u64) -> syscall::SyscallResult {
@@ -5058,14 +5651,43 @@ fn sc_path_dirname(arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> syscall::Sysca
 }
 
 fn sc_file_read_all(arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> syscall::SyscallResult {
-    let p=match user_read_path(arg0,arg1){Ok(p)=>p,Err(e)=>return syscall_error(e)}; let r=resolve_path(p); let l=resolved_len(&r); let idx=match find_fs(&r,l){Some(i)=>i,None=>return syscall_error(syscall::ENOENT)}; let (is_dir,size)=with_fs(|fs|(fs[idx].is_dir,fs[idx].size)); if is_dir{return syscall_error(syscall::EINVAL);} let mut tmp=[0u8;MAX_FILE_SIZE]; with_fs(|fs|{tmp[..size].copy_from_slice(&fs[idx].data[..size]);}); match sc_copy_to_user(arg2,arg3,&tmp[..size]){Ok(n)=>syscall::SyscallResult::success(n),Err(e)=>syscall_error(e)}
+    let p=match user_read_path(arg0,arg1){Ok(p)=>p,Err(e)=>return syscall_error(e)};
+    let r=resolve_path(p); let l=resolved_len(&r);
+    match ntfs_metadata_for_path(&r[..l]) {
+        Ok(Some((_, true))) => return syscall_error(syscall::EINVAL),
+        Ok(Some((size, false))) => {
+            let path = match core::str::from_utf8(&r[..l]) {
+                Ok(path) => path,
+                Err(_) => return syscall_error(syscall::EINVAL),
+            };
+            let mut tmp=[0u8;MAX_FILE_SIZE];
+            let size = match read_ntfs_small_file(path, size, &mut tmp) {
+                Ok(size) => size,
+                Err(error) => return syscall_error(error),
+            };
+            return match sc_copy_to_user(arg2,arg3,&tmp[..size]) {
+                Ok(n)=>syscall::SyscallResult::success(n),
+                Err(e)=>syscall_error(e),
+            };
+        }
+        Ok(None) => {}
+        Err(error) => return syscall_error(error),
+    }
+    let idx=match find_fs(&r,l){Some(i)=>i,None=>return syscall_error(syscall::ENOENT)};
+    let (is_dir,size)=with_fs(|fs|(fs[idx].is_dir,fs[idx].size));
+    if is_dir{return syscall_error(syscall::EINVAL);}
+    let mut tmp=[0u8;MAX_FILE_SIZE];
+    with_fs(|fs|{tmp[..size].copy_from_slice(&fs[idx].data[..size]);});
+    match sc_copy_to_user(arg2,arg3,&tmp[..size]){Ok(n)=>syscall::SyscallResult::success(n),Err(e)=>syscall_error(e)}
 }
 
 fn sc_file_write_all(arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> syscall::SyscallResult {
+    if let Some(error) = reject_ntfs_mutation() { return error; }
     let p=match user_read_path(arg0,arg1){Ok(p)=>p,Err(e)=>return syscall_error(e)}; let src=match sc_read_user(arg2,arg3){Ok(s)=>s,Err(e)=>return syscall_error(e)}; let r=resolve_path(p); let l=resolved_len(&r); let n=core::cmp::min(src.len(),MAX_FILE_SIZE); if let Some(idx)=find_fs(&r,l){ with_fs(|fs|{ if fs[idx].is_dir{return;} fs[idx].data[..n].copy_from_slice(&src[..n]); for b in &mut fs[idx].data[n..fs[idx].size]{*b=0;} fs[idx].size=n; }); return syscall::SyscallResult::success(n as u64);} with_fs(|fs|{ for i in 0..MAX_FS_FILES{ if !fs[i].used{ fs[i].used=true; fs[i].is_dir=false; let nlm=core::cmp::min(l,64); fs[i].name=[0;64]; fs[i].name[..nlm].copy_from_slice(&r[..nlm]); fs[i].name_len=nlm; fs[i].size=n; fs[i].data[..n].copy_from_slice(&src[..n]); return syscall::SyscallResult::success(n as u64);} } syscall_error(syscall::ENOSPC) })
 }
 
 fn sc_file_append(arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> syscall::SyscallResult {
+    if let Some(error) = reject_ntfs_mutation() { return error; }
     let p=match user_read_path(arg0,arg1){Ok(p)=>p,Err(e)=>return syscall_error(e)}; let src=match sc_read_user(arg2,arg3){Ok(s)=>s,Err(e)=>return syscall_error(e)}; let r=resolve_path(p); let l=resolved_len(&r); let idx=match find_fs(&r,l){Some(i)=>i,None=>return syscall_error(syscall::ENOENT)}; with_fs(|fs|{ if fs[idx].is_dir{return syscall_error(syscall::EINVAL);} let can=core::cmp::min(src.len(), MAX_FILE_SIZE.saturating_sub(fs[idx].size)); let off=fs[idx].size; fs[idx].data[off..off+can].copy_from_slice(&src[..can]); fs[idx].size+=can; syscall::SyscallResult::success(can as u64) })
 }
 
@@ -5078,18 +5700,43 @@ fn sc_file_move_path(arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> syscall::Sys
 }
 
 fn sc_dir_list_count(arg0: u64, arg1: u64) -> syscall::SyscallResult {
-    let p=match user_read_path(arg0,arg1){Ok(p)=>p,Err(e)=>return syscall_error(e)}; let r=resolve_path(p); let l=resolved_len(&r); let mut c=0u64; with_fs(|fs|{ for i in 0..MAX_FS_FILES{ if !fs[i].used{continue;} if l==1 && r[0]==b'/'{ if fs[i].name_len>0{c+=1;} continue;} if fs[i].name_len>l+1 && fs[i].name[..l]==r[..l] && fs[i].name[l]==b'/'{ let rest=&fs[i].name[l+1..fs[i].name_len]; if !rest.iter().any(|&b|b==b'/'){c+=1;} } } }); syscall::SyscallResult::success(c)
+    let p=match user_read_path(arg0,arg1){Ok(p)=>p,Err(e)=>return syscall_error(e)};
+    let r=resolve_path(p); let l=resolved_len(&r);
+    if let Some((_, is_dir)) = match ntfs_metadata_for_path(&r[..l]) {
+        Ok(metadata) => metadata,
+        Err(error) => return syscall_error(error),
+    } {
+        if !is_dir { return syscall_error(syscall::ENOTDIR); }
+        let path = match core::str::from_utf8(&r[..l]) {
+            Ok(path) => path,
+            Err(_) => return syscall_error(syscall::EINVAL),
+        };
+        return match ntfs::directory_count(path) {
+            Ok(count) => syscall::SyscallResult::success(count as u64),
+            Err(error) => syscall_error(ntfs_errno(error)),
+        };
+    }
+    let mut c=0u64; with_fs(|fs|{ for i in 0..MAX_FS_FILES{ if !fs[i].used{continue;} if l==1 && r[0]==b'/'{ if fs[i].name_len>0{c+=1;} continue;} if fs[i].name_len>l+1 && fs[i].name[..l]==r[..l] && fs[i].name[l]==b'/'{ let rest=&fs[i].name[l+1..fs[i].name_len]; if !rest.iter().any(|&b|b==b'/'){c+=1;} } } }); syscall::SyscallResult::success(c)
 }
 
 fn sc_fs_free_space() -> syscall::SyscallResult {
+    if ntfs::is_mounted() {
+        return syscall_error(syscall::ENOTSUP);
+    }
     let mut used=0u64; with_fs(|fs|{ for i in 0..MAX_FS_FILES{ if fs[i].used{used+=fs[i].size as u64;} } }); syscall::SyscallResult::success((MAX_FS_FILES as u64 * MAX_FILE_SIZE as u64).saturating_sub(used))
 }
 
 fn sc_fs_total_space() -> syscall::SyscallResult {
+    if ntfs::is_mounted() {
+        return syscall_error(syscall::ENOTSUP);
+    }
     syscall::SyscallResult::success(MAX_FS_FILES as u64 * MAX_FILE_SIZE as u64)
 }
 
 fn sc_fs_file_count() -> syscall::SyscallResult {
+    if ntfs::is_mounted() {
+        return syscall_error(syscall::ENOTSUP);
+    }
     let mut c=0u64; with_fs(|fs|{ for i in 0..MAX_FS_FILES{ if fs[i].used{c+=1;} } }); syscall::SyscallResult::success(c)
 }
 
@@ -5098,6 +5745,9 @@ fn sc_path_normalize(arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> syscall::Sys
 }
 
 fn sc_file_touch(arg0: u64, arg1: u64) -> syscall::SyscallResult {
+    if let Some(error) = reject_ntfs_mutation() {
+        return error;
+    }
     let p=match user_read_path(arg0,arg1){Ok(p)=>p,Err(e)=>return syscall_error(e)}; let r=resolve_path(p); let l=resolved_len(&r); if find_fs(&r,l).is_some(){ return syscall::SyscallResult::success(0);} with_fs(|fs|{ for i in 0..MAX_FS_FILES{ if !fs[i].used{ fs[i].used=true; fs[i].is_dir=false; fs[i].size=0; let nlm=core::cmp::min(l,64); fs[i].name=[0;64]; fs[i].name[..nlm].copy_from_slice(&r[..nlm]); fs[i].name_len=nlm; return syscall::SyscallResult::success(0);} } syscall_error(syscall::ENOSPC) })
 }
 
@@ -7824,7 +8474,7 @@ fn reboot_system(cmd: u64) -> syscall::SyscallResult {
 
 fn storage_mount_fs() {
     let Some(sector_count) = storage::initialize() else {
-        debug_write("M10 ATA primary slave: absent\n");
+        debug_write("M10 ATA primary-channel disk: absent\n");
         STORAGE_VOLUME_STATE.store(STORAGE_VOLUME_UNAVAILABLE, Ordering::Release);
         return;
     };
@@ -7833,7 +8483,43 @@ fn storage_mount_fs() {
         STORAGE_VOLUME_STATE.store(STORAGE_VOLUME_TOO_SMALL, Ordering::Release);
         return;
     }
-    debug_write("M10 ATA primary slave: found\n");
+    debug_write("M10 ATA primary-channel disk: found\n");
+
+    match storage::find_ntfs_partition() {
+        Ok(Some(_)) => {
+            match ntfs::mount_read_only() {
+                Ok(()) => debug_write("M10 NTFS mounted read-only; NTFS path routing active\n"),
+                Err(ntfs::MountError::PartitionScan) => {
+                    debug_write("M10 NTFS partition scan failed during mount\n");
+                }
+                Err(ntfs::MountError::NoNtfsPartition) => {
+                    debug_write("M10 NTFS partition disappeared during mount\n");
+                }
+                Err(ntfs::MountError::VolumeTooLarge) => {
+                    debug_write("M10 NTFS volume exceeds current kernel heap limit\n");
+                }
+                Err(ntfs::MountError::Ntfs(viva_uefi_ntfs::NtfsError::ReadOnly)) => {
+                    debug_write("M10 NTFS unsafe volume flags; refusing mount\n");
+                }
+                Err(ntfs::MountError::Ntfs(_)) => {
+                    debug_write("M10 NTFS mount failed validation\n");
+                }
+            }
+            STORAGE_VOLUME_STATE.store(STORAGE_VOLUME_UNAVAILABLE, Ordering::Release);
+        }
+        Ok(None) => {
+            debug_write("M10 NTFS root not found; no AlphaFS fallback\n");
+            STORAGE_VOLUME_STATE.store(STORAGE_VOLUME_UNAVAILABLE, Ordering::Release);
+        }
+        Err(_) => {
+            debug_write("M10 partition scan failed; refusing filesystem writes\n");
+            STORAGE_VOLUME_STATE.store(STORAGE_VOLUME_CORRUPT, Ordering::Release);
+        }
+    }
+
+    if STORAGE_VOLUME_STATE.load(Ordering::Acquire) != STORAGE_VOLUME_FRESH {
+        return;
+    }
 
     let mut best: Option<(usize, u64, usize, u32)> = None;
     let mut legacy_best: Option<(u64, u64, usize)> = None;
@@ -7894,10 +8580,7 @@ fn storage_mount_fs() {
         STORAGE_VOLUME_STATE.store(STORAGE_VOLUME_CORRUPT, Ordering::Release);
         debug_write("M10 AlphaFS: invalid volume\n");
     } else {
-        STORAGE_ACTIVE_SLOT.store(1, Ordering::Relaxed);
-        STORAGE_GENERATION.store(0, Ordering::Relaxed);
-        STORAGE_VOLUME_STATE.store(STORAGE_VOLUME_FRESH, Ordering::Release);
-        debug_write("M10 AlphaFS: blank volume\n");
+        STORAGE_VOLUME_STATE.store(STORAGE_VOLUME_UNAVAILABLE, Ordering::Release);
     }
 }
 
@@ -8387,6 +9070,23 @@ fn init_fs() {
             return;
         };
         FS_FILES[storage_index].size = storage_size;
+
+        let Some(ntfs_test_index) = fs_create(b"/bin/ntfs-root-test", false) else {
+            return;
+        };
+        let ntfs_test_code = core::slice::from_raw_parts(
+            core::ptr::addr_of!(m10_ntfs_root_test_start),
+            core::ptr::addr_of!(m10_ntfs_root_test_end) as usize
+                - core::ptr::addr_of!(m10_ntfs_root_test_start) as usize,
+        );
+        let Some(ntfs_test_size) = elf::build_embedded_executable(
+            &mut FS_FILES[ntfs_test_index].data,
+            ntfs_test_code,
+            USER_CODE_BASE,
+        ) else {
+            return;
+        };
+        FS_FILES[ntfs_test_index].size = ntfs_test_size;
         FS_INIT = true;
     }
 }
@@ -8464,6 +9164,52 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64, _mode: u64) -> syscall::Sy
     };
     let path = &path_buf[..n];
     let flags = flags as u32;
+    if ntfs::is_mounted() {
+        let Ok(path_text) = core::str::from_utf8(path) else {
+            return syscall_error(syscall::EINVAL);
+        };
+        match ntfs::metadata(path_text) {
+            Ok((_, is_dir)) => {
+                if flags & (syscall::O_WRITE | syscall::O_CREATE | syscall::O_TRUNC) != 0 {
+                    return syscall_error(syscall::EROFS);
+                }
+                if flags & syscall::O_DIR != 0 && !is_dir {
+                    return syscall_error(syscall::ENOTDIR);
+                }
+                lock_kernel();
+                let slot = (0..MAX_OPEN_FILES).find(|&index| unsafe { !OPEN_FILES[index].used });
+                let Some(slot) = slot else {
+                    unlock_kernel();
+                    return syscall_error(syscall::ENOMEM);
+                };
+                let mut stored_path = [0; 64];
+                stored_path[..n].copy_from_slice(path);
+                unsafe {
+                    OPEN_FILES[slot] = OpenFile {
+                        used: true,
+                        fs_index: MAX_FS_FILES,
+                        offset: 0,
+                        flags,
+                        is_ntfs: true,
+                        path: stored_path,
+                        path_len: n,
+                    };
+                }
+                unlock_kernel();
+                return syscall::SyscallResult {
+                    value: make_handle(HANDLE_KIND_FILE, slot as u32),
+                    error: 0,
+                };
+            }
+            Err(viva_uefi_ntfs::NtfsError::NotFound) => {
+                if flags & syscall::O_CREATE != 0 {
+                    return syscall_error(syscall::EROFS);
+                }
+                return syscall_error(syscall::ENOENT);
+            }
+            Err(error) => return syscall_error(ntfs_errno(error)),
+        }
+    }
     let fs_idx = if let Some(idx) = fs_find(path) {
         if flags & syscall::O_TRUNC != 0 {
             lock_kernel();
@@ -8501,12 +9247,101 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64, _mode: u64) -> syscall::Sy
             fs_index: fs_idx,
             offset: 0,
             flags,
+            is_ntfs: false,
+            path: [0; 64],
+            path_len: 0,
         };
     }
     unlock_kernel();
     syscall::SyscallResult {
         value: make_handle(HANDLE_KIND_FILE, slot as u32),
         error: 0,
+    }
+}
+
+fn ntfs_errno(error: viva_uefi_ntfs::NtfsError) -> u64 {
+    use viva_uefi_ntfs::NtfsError;
+    match error {
+        NtfsError::NotFound => syscall::ENOENT,
+        NtfsError::AlreadyExists => syscall::EEXIST,
+        NtfsError::NotADirectory => syscall::ENOTDIR,
+        NtfsError::IsADirectory => syscall::EISDIR,
+        NtfsError::NoFreeClusters | NtfsError::NoFreeMftRecords | NtfsError::DiskFull => {
+            syscall::ENOSPC
+        }
+        NtfsError::InvalidParameter | NtfsError::BufferTooSmall => syscall::EINVAL,
+        NtfsError::ReadOnly => syscall::EROFS,
+        NtfsError::UnsupportedFeature(_) => syscall::ENOTSUP,
+        NtfsError::IoError
+        | NtfsError::InvalidBootSector
+        | NtfsError::InvalidSignature
+        | NtfsError::InvalidAttribute
+        | NtfsError::FixupFailed
+        | NtfsError::FileTooLarge
+        | NtfsError::InvalidDataRun
+        | NtfsError::UefiStatus(_)
+        | NtfsError::AttributeNotFound
+        | NtfsError::DirectoryNotEmpty => syscall::EIO,
+    }
+}
+
+fn ntfs_metadata_for_path(path: &[u8]) -> Result<Option<(u64, bool)>, u64> {
+    init_fs();
+    if !ntfs::is_mounted() {
+        return Ok(None);
+    }
+    let path = core::str::from_utf8(path).map_err(|_| syscall::EINVAL)?;
+    match ntfs::metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(viva_uefi_ntfs::NtfsError::NotFound) => Err(syscall::ENOENT),
+        Err(error) => Err(ntfs_errno(error)),
+    }
+}
+
+fn read_ntfs_small_file(path: &str, size: u64, output: &mut [u8]) -> Result<usize, u64> {
+    let size = usize::try_from(size).map_err(|_| syscall::ENOEXEC)?;
+    if size > output.len() {
+        return Err(syscall::ENOEXEC);
+    }
+    let mut offset = 0;
+    while offset < size {
+        let end = (offset + 4096).min(size);
+        let (read, _) = ntfs::read_at(path, offset as u64, &mut output[offset..end])
+            .map_err(ntfs_errno)?;
+        if read == 0 {
+            return Err(syscall::EIO);
+        }
+        offset += read;
+    }
+    Ok(size)
+}
+
+fn read_ntfs_file(path: &str, size: u64) -> Result<alloc::vec::Vec<u8>, u64> {
+    let size = usize::try_from(size).map_err(|_| syscall::ENOEXEC)?;
+    let mut output = alloc::vec::Vec::new();
+    output
+        .try_reserve_exact(size)
+        .map_err(|_| syscall::ENOMEM)?;
+    output.resize(size, 0);
+    let mut offset = 0;
+    while offset < size {
+        let end = offset.saturating_add(4096).min(size);
+        let (read, _) = ntfs::read_at(path, offset as u64, &mut output[offset..end])
+            .map_err(ntfs_errno)?;
+        if read == 0 || read > end - offset {
+            return Err(syscall::EIO);
+        }
+        offset += read;
+    }
+    Ok(output)
+}
+
+fn reject_ntfs_mutation() -> Option<syscall::SyscallResult> {
+    init_fs();
+    if ntfs::is_mounted() {
+        Some(syscall_error(syscall::EROFS))
+    } else {
+        None
     }
 }
 
@@ -8540,6 +9375,29 @@ fn sys_file_read(handle: u64, buffer: u64, length: u64) -> syscall::SyscallResul
     if of.flags & syscall::O_READ == 0 {
         unlock_kernel();
         return syscall_error(syscall::EBADF);
+    }
+    if of.is_ntfs {
+        let Ok(path) = core::str::from_utf8(&of.path[..of.path_len]) else {
+            unlock_kernel();
+            return syscall_error(syscall::EINVAL);
+        };
+        let read_len = len.min(4096);
+        let output = unsafe { core::slice::from_raw_parts_mut(buffer as *mut u8, read_len) };
+        let (bytes_read, _) = match ntfs::read_at(path, of.offset as u64, output) {
+            Ok(result) => result,
+            Err(error) => {
+                unlock_kernel();
+                return syscall_error(ntfs_errno(error));
+            }
+        };
+        unsafe {
+            OPEN_FILES[slot].offset = of.offset.saturating_add(bytes_read);
+        }
+        unlock_kernel();
+        return syscall::SyscallResult {
+            value: bytes_read as u64,
+            error: 0,
+        };
     }
     let fs_idx = of.fs_index;
     let is_dir = unsafe { FS_FILES[fs_idx].is_dir };
@@ -8584,6 +9442,10 @@ fn sys_file_write(handle: u64, buffer: u64, length: u64) -> syscall::SyscallResu
         unlock_kernel();
         return syscall_error(syscall::EBADF);
     }
+    if of.is_ntfs {
+        unlock_kernel();
+        return syscall_error(syscall::EROFS);
+    }
     let fs_idx = of.fs_index;
     let is_dir = unsafe { FS_FILES[fs_idx].is_dir };
     if is_dir {
@@ -8622,7 +9484,21 @@ fn sys_seek(handle: u64, offset: u64, whence: u64) -> syscall::SyscallResult {
     };
     lock_kernel();
     let of = unsafe { OPEN_FILES[slot] };
-    let size = unsafe { FS_FILES[of.fs_index].size } as i64;
+    let size = if of.is_ntfs {
+        let Ok(path) = core::str::from_utf8(&of.path[..of.path_len]) else {
+            unlock_kernel();
+            return syscall_error(syscall::EINVAL);
+        };
+        match ntfs::metadata(path) {
+            Ok((size, _)) => size.min(i64::MAX as u64) as i64,
+            Err(error) => {
+                unlock_kernel();
+                return syscall_error(ntfs_errno(error));
+            }
+        }
+    } else {
+        unsafe { FS_FILES[of.fs_index].size as i64 }
+    };
     let cur = of.offset as i64;
     let off = offset as i64;
     let new_off = match whence {
@@ -8658,6 +9534,32 @@ fn sys_stat(path_ptr: u64, path_len: u64, stat_ptr: u64) -> syscall::SyscallResu
     if !valid_user_range_access(stat_ptr, core::mem::size_of::<syscall::FileStat>(), true) {
         return syscall_error(syscall::EFAULT);
     }
+    if ntfs::is_mounted() {
+        let Ok(path) = core::str::from_utf8(&path_buf[..n]) else {
+            return syscall_error(syscall::EINVAL);
+        };
+        match ntfs::metadata(path) {
+            Ok((size, is_dir)) => {
+                let stat = syscall::FileStat {
+                    size,
+                    mode: if is_dir { 0o755 } else { 0o644 },
+                    flags: if is_dir { 1 } else { 0 },
+                };
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        core::ptr::addr_of!(stat).cast::<u8>(),
+                        stat_ptr as *mut u8,
+                        core::mem::size_of::<syscall::FileStat>(),
+                    );
+                }
+                return syscall::SyscallResult { value: 0, error: 0 };
+            }
+            Err(viva_uefi_ntfs::NtfsError::NotFound) => {
+                return syscall_error(syscall::ENOENT);
+            }
+            Err(error) => return syscall_error(ntfs_errno(error)),
+        }
+    }
     let Some(idx) = fs_find(&path_buf[..n]) else {
         return syscall_error(syscall::ENOENT);
     };
@@ -8686,6 +9588,44 @@ fn sys_readdir(handle: u64, entry_ptr: u64) -> syscall::SyscallResult {
     }
     lock_kernel();
     let of = unsafe { OPEN_FILES[slot] };
+    if of.is_ntfs {
+        let Ok(path) = core::str::from_utf8(&of.path[..of.path_len]) else {
+            unlock_kernel();
+            return syscall_error(syscall::EINVAL);
+        };
+        let entry_result = ntfs::directory_entry(path, of.offset);
+        match entry_result {
+            Ok(Some((name, is_dir, size))) => {
+                let name = name.as_bytes();
+                let name_len = name.len().min(64);
+                let mut entry = syscall::DirEntry {
+                    name_len: name_len as u32,
+                    entry_type: if is_dir { 2 } else { 1 },
+                    size,
+                    name: [0; 64],
+                };
+                entry.name[..name_len].copy_from_slice(&name[..name_len]);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        core::ptr::addr_of!(entry).cast::<u8>(),
+                        entry_ptr as *mut u8,
+                        core::mem::size_of::<syscall::DirEntry>(),
+                    );
+                    OPEN_FILES[slot].offset = of.offset.saturating_add(1);
+                }
+                unlock_kernel();
+                return syscall::SyscallResult { value: 1, error: 0 };
+            }
+            Ok(None) => {
+                unlock_kernel();
+                return syscall::SyscallResult { value: 0, error: 0 };
+            }
+            Err(error) => {
+                unlock_kernel();
+                return syscall_error(ntfs_errno(error));
+            }
+        }
+    }
     let dir_idx = of.fs_index;
     let (is_dir, dir_name_len) = unsafe { (FS_FILES[dir_idx].is_dir, FS_FILES[dir_idx].name_len) };
     if !is_dir {
@@ -9016,6 +9956,7 @@ fn sys_spawn(path_ptr: u64, path_len: u64, _argv_ptr: u64, _flags: u64) -> sysca
             context_valid: false,
             scheduler_test: false,
             preemption_test: false,
+            fpu_test: false,
             user_fault_test: false,
             fault_survivor_test: false,
             init_process: false,
