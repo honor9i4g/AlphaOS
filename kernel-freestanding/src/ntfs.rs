@@ -2,6 +2,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use alloc::string::String;
+use crate::ntfs_safety;
 use viva_uefi_ntfs::attrib::{ATTR_VOLUME_INFORMATION, AttributeData, VolumeInformation};
 use viva_uefi_ntfs::error::NtfsError;
 use viva_uefi_ntfs::file::NtfsFile;
@@ -10,6 +11,8 @@ use viva_uefi_ntfs::{BlockDevice, NtfsBootRecord, NtfsVolume};
 
 const SECTOR_SIZE: usize = 512;
 const MAX_BITMAP_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CLUSTER_SIZE: usize = 64 * 1024;
+const MAX_METADATA_RECORD_SIZE: usize = 64 * 1024;
 
 struct AtaPartitionDevice {
     partition: crate::partition::Partition,
@@ -82,6 +85,9 @@ pub enum MountError {
     PartitionScan,
     NoNtfsPartition,
     VolumeTooLarge,
+    UnsafeVolumeFlags,
+    HibernatedVolume,
+    HibernationCheckFailed(NtfsError),
     Ntfs(NtfsError),
 }
 
@@ -94,10 +100,24 @@ pub fn mount_read_only() -> Result<(), MountError> {
     device
         .read_sectors(0, &mut boot_sector)
         .map_err(MountError::Ntfs)?;
+    if !valid_boot_record_encoding(&boot_sector) {
+        return Err(MountError::Ntfs(NtfsError::InvalidBootSector));
+    }
     let boot_record = NtfsBootRecord::parse(&boot_sector).map_err(MountError::Ntfs)?;
     if boot_record.bytes_per_sector as usize != SECTOR_SIZE
         || boot_record.total_sectors > partition.sector_count
         || boot_record.sectors_per_cluster == 0
+        || !boot_record.sectors_per_cluster.is_power_of_two()
+        || boot_record.cluster_size() > MAX_CLUSTER_SIZE
+        || boot_record.total_sectors == 0
+        || boot_record.mft_lcn >= boot_record.total_sectors
+            / u64::from(boot_record.sectors_per_cluster)
+        || boot_record.mft_mirr_lcn >= boot_record.total_sectors
+            / u64::from(boot_record.sectors_per_cluster)
+        || !boot_record.mft_record_size.is_power_of_two()
+        || !(SECTOR_SIZE..=MAX_METADATA_RECORD_SIZE).contains(&boot_record.mft_record_size)
+        || !boot_record.index_record_size.is_power_of_two()
+        || !(SECTOR_SIZE..=MAX_METADATA_RECORD_SIZE).contains(&boot_record.index_record_size)
     {
         return Err(MountError::Ntfs(NtfsError::InvalidBootSector));
     }
@@ -126,7 +146,10 @@ pub fn mount_read_only() -> Result<(), MountError> {
     let volume_info =
         VolumeInformation::parse(volume_info_bytes).map_err(MountError::Ntfs)?;
     if volume_info.flags != 0 {
-        return Err(MountError::Ntfs(NtfsError::ReadOnly));
+        return Err(MountError::UnsafeVolumeFlags);
+    }
+    if hiberfil_indicates_hibernation(&mut volume).map_err(MountError::HibernationCheckFailed)? {
+        return Err(MountError::HibernatedVolume);
     }
 
     let interrupt_flags = acquire_volume_lock();
@@ -138,6 +161,68 @@ pub fn mount_read_only() -> Result<(), MountError> {
     *current = Some(volume);
     release_volume_lock(interrupt_flags);
     Ok(())
+}
+
+fn hiberfil_indicates_hibernation(
+    volume: &mut NtfsVolume<AtaPartitionDevice>,
+) -> viva_uefi_ntfs::Result<bool> {
+    let record = match volume.lookup_path("/hiberfil.sys") {
+        Ok(record) => record,
+        Err(NtfsError::NotFound) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let mut file = NtfsFile::new(volume, record);
+    let file_size = file.get_size();
+    if file.is_directory() || file_size < ntfs_safety::HIBERFIL_HEADER_SIZE {
+        return Ok(true);
+    }
+
+    let mut header = [0; ntfs_safety::HIBERFIL_HEADER_SIZE as usize];
+    let bytes_read = file.read(&mut header)?;
+    let signature = [header[0], header[1], header[2], header[3]];
+    Ok(ntfs_safety::hiberfil_indicates_hibernation(
+        file_size,
+        bytes_read,
+        &signature,
+    ))
+}
+
+fn valid_boot_record_encoding(sector: &[u8; SECTOR_SIZE]) -> bool {
+    let bytes_per_sector = u16::from_le_bytes([sector[0x0B], sector[0x0C]]);
+    let sectors_per_cluster = sector[0x0D];
+    if bytes_per_sector as usize != SECTOR_SIZE || !sectors_per_cluster.is_power_of_two() {
+        return false;
+    }
+    let Some(cluster_size) = usize::from(bytes_per_sector)
+        .checked_mul(usize::from(sectors_per_cluster))
+    else {
+        return false;
+    };
+    if cluster_size > MAX_CLUSTER_SIZE {
+        return false;
+    }
+    valid_record_size(sector[0x40], cluster_size, 1024)
+        && valid_record_size(sector[0x44], cluster_size, 4096)
+}
+
+fn valid_record_size(encoded_size: u8, cluster_size: usize, default_size: usize) -> bool {
+    let size = if encoded_size == 0 {
+        Some(default_size)
+    } else {
+        let signed_size = encoded_size as i8;
+        if signed_size > 0 {
+            usize::from(encoded_size).checked_mul(cluster_size)
+        } else {
+            let shift = usize::from(encoded_size.wrapping_neg());
+            if !(9..=16).contains(&shift) {
+                return false;
+            }
+            1usize.checked_shl(shift as u32)
+        }
+    };
+    size.is_some_and(|size| {
+        size.is_power_of_two() && (SECTOR_SIZE..=MAX_METADATA_RECORD_SIZE).contains(&size)
+    })
 }
 
 pub fn is_mounted() -> bool {

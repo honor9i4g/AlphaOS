@@ -216,27 +216,43 @@ mounted, normal file and executable lookups use NTFS and missing paths do not
 fall through to `FS_FILES`; embedded boot-test programs remain kernel-resident.
 NTFS ELF files are read in chunks with fallible allocation, but are still
 limited by the fixed 8 MiB kernel heap; the volume bitmap also retains its
-current size cap.
-The QEMU read-only test checks this no-fallback behavior and verifies file
-creation is rejected with `EROFS`. The disposable fixture has no `/sbin/init`,
-so it does not validate booting a userspace system from NTFS.
-Nonzero `$VOLUME_INFORMATION` flags are refused. NTFS writes and journal
-recovery are not implemented, and hibernation detection is incomplete, so the
-kernel deliberately refuses modifications and skips its persistent-write
-self-test when NTFS is mounted. Some filesystem-space queries are unsupported.
-AHCI and NVMe are also unsupported. M10 is incomplete: do not use this kernel
-for daily storage or to modify valuable NTFS disks.
+current size cap. Relative opens and `stat` paths are resolved against the
+current directory, and `FileReadAll` streams through a bounded 4 KiB buffer.
+The QEMU read-only test checks this no-fallback behavior, NTFS root-directory
+`fstat` and directory count, reads `/test_read.txt` when the test fixture
+includes it, and verifies that file creation is rejected with `EROFS`. A
+disposable image independently formatted by `ntfs-3g`, containing
+`/sbin/init` and `/test_read.txt` booted in QEMU; the M6 init launcher, M7
+process lifecycle, and M10 root lookup tests passed. A separate disposable
+image with nonzero `$VOLUME_INFORMATION` flags was refused. This checks the
+driver's flag handling, not actual Windows dirty-volume detection. Mount also
+refuses a root `hiberfil.sys` whose first 4 KiB is incomplete or whose header
+starts with `hibr` or `HIBR`. The signature/length rules have host-side unit
+tests; a failed check also refuses mounting. These checks have not yet been
+verified against a Windows-hibernated volume.
+
+These are preliminary Linux-tool-formatted image tests, not validation against
+a Windows-formatted NTFS volume. NTFS writes and journal recovery are not
+implemented, so the kernel deliberately refuses modifications and skips its
+persistent-write self-test when NTFS is mounted. Hibernation and dirty-volume
+refusal still need validation on Windows-created test images. The fixed 8 MiB
+heap and bitmap cap limit supported volume sizes, and some filesystem-space
+queries are unsupported. AHCI and NVMe are also unsupported. M10 is
+incomplete: do not use this kernel for daily storage or modify valuable NTFS
+disks.
 
 The current ATA PIO driver expects legacy IDE ports; use QEMU's `pc` machine
-model (`-machine pc`) for primary-channel disk testing. The preliminary
-read-only mount was tested with a disposable NTFS image made by the candidate
-driver's formatter; this is not independent Windows interoperability testing.
+model (`-machine pc`) for primary-channel disk testing. The read-only NTFS
+tests above do not establish Windows-volume interoperability or safe write
+support.
 
 Run the host-side partition validation tests from the repository root:
 
 ```powershell
 rustc --edition=2024 --test .\kernel-freestanding\tests\partition_validation.rs -o .\kernel-freestanding\target\partition-validation.exe
 .\kernel-freestanding\target\partition-validation.exe
+rustc --edition=2024 --test .\kernel-freestanding\tests\ntfs_safety.rs -o .\kernel-freestanding\target\ntfs-safety.exe
+.\kernel-freestanding\target\ntfs-safety.exe
 ```
 
 ## M11 user-process FPU/SIMD state (partial)

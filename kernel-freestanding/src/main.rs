@@ -14,6 +14,7 @@ mod partition;
 mod ps2;
 mod storage;
 mod ntfs;
+mod ntfs_safety;
 
 use alphaos_syscall_abi as syscall;
 use core::arch::{asm, global_asm};
@@ -1511,7 +1512,7 @@ global_asm!(
     "m10_storage_test_end:",
     ".global m10_ntfs_root_test_start",
     "m10_ntfs_root_test_start:",
-    "sub rsp, 16",
+    "sub rsp, 64",
     "mov r15d, 45",
     "lea rdi, [rip + m10_ramfs_only_path]",
     "mov esi, 10",
@@ -1523,6 +1524,97 @@ global_asm!(
     "jz .Lm10_ntfs_root_test_fail",
     "cmp rdx, 2",
     "jne .Lm10_ntfs_root_test_fail",
+    "mov r15d, 46",
+    "lea rdi, [rip + m10_ntfs_root_path]",
+    "mov esi, 1",
+    "mov edx, 1",
+    "xor ecx, ecx",
+    "mov eax, 3",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lm10_ntfs_root_test_fail",
+    "mov r12, rax",
+    "mov rdi, r12",
+    "mov rsi, rsp",
+    "mov eax, 42",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lm10_ntfs_root_test_fail",
+    "cmp dword ptr [rsp + 8], 493",
+    "jne .Lm10_ntfs_root_test_fail",
+    "lea rdi, [rip + m10_ntfs_root_path]",
+    "mov esi, 1",
+    "mov eax, 231",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lm10_ntfs_root_test_fail",
+    "test rax, rax",
+    "jz .Lm10_ntfs_root_test_fail",
+    "mov rdi, r12",
+    "mov eax, 4",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lm10_ntfs_root_test_fail",
+    "mov r15d, 47",
+    "lea rdi, [rip + m10_ntfs_test_file_path]",
+    "mov esi, 13",
+    "mov eax, 200",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lm10_ntfs_root_test_fail",
+    "test rax, rax",
+    "jz .Lm10_ntfs_skip_file_test",
+    "lea rdi, [rip + m10_ntfs_test_file_path]",
+    "mov esi, 13",
+    "mov edx, 1",
+    "xor ecx, ecx",
+    "mov eax, 3",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lm10_ntfs_root_test_fail",
+    "mov r12, rax",
+    "mov rdi, r12",
+    "mov rsi, rsp",
+    "mov eax, 42",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lm10_ntfs_root_test_fail",
+    "cmp qword ptr [rsp], 31",
+    "jne .Lm10_ntfs_root_test_fail",
+    "cmp dword ptr [rsp + 8], 420",
+    "jne .Lm10_ntfs_root_test_fail",
+    "mov rdi, r12",
+    "mov eax, 4",
+    "syscall",
+    "test rdx, rdx",
+    "jnz .Lm10_ntfs_root_test_fail",
+    "lea rdi, [rip + m10_ntfs_test_file_path]",
+    "mov esi, 13",
+    "lea rdx, [rsp + 16]",
+    "mov r10d, 31",
+    "mov eax, 226",
+    "syscall",
+    "test rdx, rdx",
+    "jz .Lm10_ntfs_read_all_ok",
+    "mov r15d, edx",
+    "jmp .Lm10_ntfs_root_test_fail",
+    ".Lm10_ntfs_read_all_ok:",
+    "cmp rax, 31",
+    "je .Lm10_ntfs_read_all_size_ok",
+    "mov r15d, 49",
+    "jmp .Lm10_ntfs_root_test_fail",
+    ".Lm10_ntfs_read_all_size_ok:",
+    "mov r15d, 48",
+    "cmp dword ptr [rsp + 16], 0x5346544e",
+    "jne .Lm10_ntfs_root_test_fail",
+    "cmp dword ptr [rsp + 32], 0x46495245",
+    "jne .Lm10_ntfs_root_test_fail",
+    "cmp word ptr [rsp + 44], 0x4d45",
+    "jne .Lm10_ntfs_root_test_fail",
+    "cmp byte ptr [rsp + 46], 0x55",
+    "jne .Lm10_ntfs_root_test_fail",
+    ".Lm10_ntfs_skip_file_test:",
+    "mov r15d, 45",
     "lea rdi, [rip + m10_readonly_create_path]",
     "mov esi, 19",
     "mov edx, 14",
@@ -1542,6 +1634,8 @@ global_asm!(
     "syscall",
     "7: jmp 7b",
     "m10_ramfs_only_path: .ascii \"/proc/info\"",
+    "m10_ntfs_root_path: .ascii \"/\"",
+    "m10_ntfs_test_file_path: .ascii \"test_read.txt\"",
     "m10_readonly_create_path: .ascii \"/m10-readonly-probe\"",
     ".global m10_ntfs_root_test_end",
     "m10_ntfs_root_test_end:",
@@ -5660,15 +5754,32 @@ fn sc_file_read_all(arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> syscall::Sysc
                 Ok(path) => path,
                 Err(_) => return syscall_error(syscall::EINVAL),
             };
-            let mut tmp=[0u8;MAX_FILE_SIZE];
-            let size = match read_ntfs_small_file(path, size, &mut tmp) {
-                Ok(size) => size,
-                Err(error) => return syscall_error(error),
+            let total = match usize::try_from(size.min(arg3)) {
+                Ok(total) => total,
+                Err(_) => return syscall_error(syscall::EINVAL),
             };
-            return match sc_copy_to_user(arg2,arg3,&tmp[..size]) {
-                Ok(n)=>syscall::SyscallResult::success(n),
-                Err(e)=>syscall_error(e),
-            };
+            let mut offset = 0usize;
+            let mut tmp = [0u8; 4096];
+            while offset < total {
+                let chunk_len = (total - offset).min(tmp.len());
+                let (read, _) = match ntfs::read_at(path, offset as u64, &mut tmp[..chunk_len]) {
+                    Ok(result) => result,
+                    Err(error) => return syscall_error(ntfs_errno(error)),
+                };
+                if read == 0 || read > chunk_len {
+                    return syscall_error(syscall::EIO);
+                }
+                let Some(destination) = arg2.checked_add(offset as u64) else {
+                    return syscall_error(syscall::EFAULT);
+                };
+                match sc_copy_to_user(destination, (total - offset) as u64, &tmp[..read]) {
+                    Ok(copied) if copied == read as u64 => {}
+                    Ok(_) => return syscall_error(syscall::EIO),
+                    Err(error) => return syscall_error(error),
+                }
+                offset += read;
+            }
+            return syscall::SyscallResult::success(offset as u64);
         }
         Ok(None) => {}
         Err(error) => return syscall_error(error),
@@ -7981,9 +8092,22 @@ fn fstat_handle(handle: u64, out_ptr: u64) -> syscall::SyscallResult {
             let Some(slot) = file_handle_slot(handle) else {
                 return syscall_error(syscall::EBADF);
             };
-            let fs_idx = unsafe { OPEN_FILES[slot].fs_index };
-            let (fsize, is_dir) =
-                unsafe { (FS_FILES[fs_idx].size as u64, FS_FILES[fs_idx].is_dir) };
+            let open_file = unsafe { OPEN_FILES[slot] };
+            let (fsize, is_dir) = if open_file.is_ntfs {
+                let Ok(path) = core::str::from_utf8(&open_file.path[..open_file.path_len]) else {
+                    return syscall_error(syscall::EINVAL);
+                };
+                match ntfs::metadata(path) {
+                    Ok(metadata) => metadata,
+                    Err(error) => return syscall_error(ntfs_errno(error)),
+                }
+            } else {
+                let fs_idx = open_file.fs_index;
+                if fs_idx >= MAX_FS_FILES {
+                    return syscall_error(syscall::EBADF);
+                }
+                unsafe { (FS_FILES[fs_idx].size as u64, FS_FILES[fs_idx].is_dir) }
+            };
             syscall::FileStat {
                 size: fsize,
                 mode: if is_dir { 0o755 } else { 0o644 },
@@ -8498,8 +8622,14 @@ fn storage_mount_fs() {
                 Err(ntfs::MountError::VolumeTooLarge) => {
                     debug_write("M10 NTFS volume exceeds current kernel heap limit\n");
                 }
-                Err(ntfs::MountError::Ntfs(viva_uefi_ntfs::NtfsError::ReadOnly)) => {
+                Err(ntfs::MountError::UnsafeVolumeFlags) => {
                     debug_write("M10 NTFS unsafe volume flags; refusing mount\n");
+                }
+                Err(ntfs::MountError::HibernatedVolume) => {
+                    debug_write("M10 NTFS hibernated volume detected; refusing mount\n");
+                }
+                Err(ntfs::MountError::HibernationCheckFailed(_)) => {
+                    debug_write("M10 NTFS hibernation check failed; refusing mount\n");
                 }
                 Err(ntfs::MountError::Ntfs(_)) => {
                     debug_write("M10 NTFS mount failed validation\n");
@@ -9168,6 +9298,15 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64, _mode: u64) -> syscall::Sy
         let Ok(path_text) = core::str::from_utf8(path) else {
             return syscall_error(syscall::EINVAL);
         };
+        let resolved = resolve_path(path_text);
+        let resolved_len = resolved_len(&resolved);
+        if resolved_len > 64 {
+            return syscall_error(syscall::EINVAL);
+        }
+        let resolved_path = &resolved[..resolved_len];
+        let Ok(path_text) = core::str::from_utf8(resolved_path) else {
+            return syscall_error(syscall::EINVAL);
+        };
         match ntfs::metadata(path_text) {
             Ok((_, is_dir)) => {
                 if flags & (syscall::O_WRITE | syscall::O_CREATE | syscall::O_TRUNC) != 0 {
@@ -9183,7 +9322,7 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64, _mode: u64) -> syscall::Sy
                     return syscall_error(syscall::ENOMEM);
                 };
                 let mut stored_path = [0; 64];
-                stored_path[..n].copy_from_slice(path);
+                stored_path[..resolved_len].copy_from_slice(resolved_path);
                 unsafe {
                     OPEN_FILES[slot] = OpenFile {
                         used: true,
@@ -9192,7 +9331,7 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64, _mode: u64) -> syscall::Sy
                         flags,
                         is_ntfs: true,
                         path: stored_path,
-                        path_len: n,
+                        path_len: resolved_len,
                     };
                 }
                 unlock_kernel();
@@ -9296,24 +9435,6 @@ fn ntfs_metadata_for_path(path: &[u8]) -> Result<Option<(u64, bool)>, u64> {
         Err(viva_uefi_ntfs::NtfsError::NotFound) => Err(syscall::ENOENT),
         Err(error) => Err(ntfs_errno(error)),
     }
-}
-
-fn read_ntfs_small_file(path: &str, size: u64, output: &mut [u8]) -> Result<usize, u64> {
-    let size = usize::try_from(size).map_err(|_| syscall::ENOEXEC)?;
-    if size > output.len() {
-        return Err(syscall::ENOEXEC);
-    }
-    let mut offset = 0;
-    while offset < size {
-        let end = (offset + 4096).min(size);
-        let (read, _) = ntfs::read_at(path, offset as u64, &mut output[offset..end])
-            .map_err(ntfs_errno)?;
-        if read == 0 {
-            return Err(syscall::EIO);
-        }
-        offset += read;
-    }
-    Ok(size)
 }
 
 fn read_ntfs_file(path: &str, size: u64) -> Result<alloc::vec::Vec<u8>, u64> {
@@ -9536,6 +9657,11 @@ fn sys_stat(path_ptr: u64, path_len: u64, stat_ptr: u64) -> syscall::SyscallResu
     }
     if ntfs::is_mounted() {
         let Ok(path) = core::str::from_utf8(&path_buf[..n]) else {
+            return syscall_error(syscall::EINVAL);
+        };
+        let resolved = resolve_path(path);
+        let canonical_len = resolved_len(&resolved);
+        let Ok(path) = core::str::from_utf8(&resolved[..canonical_len]) else {
             return syscall_error(syscall::EINVAL);
         };
         match ntfs::metadata(path) {

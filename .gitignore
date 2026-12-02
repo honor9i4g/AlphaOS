@@ -1,5 +1,6 @@
 (.gitignore)
 RELEASE-0.2.0.md
+codex.md
 _tmp_build.py
 _append_apply.py
 _fix.py
