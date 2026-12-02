@@ -232,7 +232,10 @@ tests; a failed check also refuses mounting. These checks have not yet been
 verified against a Windows-hibernated volume.
 
 These are preliminary Linux-tool-formatted image tests, not validation against
-a Windows-formatted NTFS volume. NTFS writes and journal recovery are not
+a Windows-formatted NTFS volume. Host-side journal tests now cover client
+record headers and single-record, USA-protected 4 KiB `RCRD` pages. This codec
+does not append to `$LogFile`, update restart/transaction state, or implement
+replay and undo. NTFS writes and journal recovery are therefore not
 implemented, so the kernel deliberately refuses modifications and skips its
 persistent-write self-test when NTFS is mounted. Hibernation and dirty-volume
 refusal still need validation on Windows-created test images. The fixed 8 MiB

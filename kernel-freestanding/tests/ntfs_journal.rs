@@ -140,3 +140,63 @@ fn rejects_non_client_lfs_records() {
         Err(ntfs_journal::Error::InvalidRecordType)
     );
 }
+
+#[test]
+fn round_trips_a_record_page_with_multi_sector_fixups() {
+    let fields = ntfs_journal::LogRecordFields {
+        lsn: 0x1234_5678,
+        previous_lsn: 0x1122,
+        undo_next_lsn: 0,
+        client_id: *b"NTFS",
+        transaction_id: 7,
+        flags: 0,
+        client_data: &[0xA5; 600],
+    };
+    let record = ntfs_journal::encode_log_record(fields).unwrap();
+    let page = ntfs_journal::encode_log_record_page(&record, 0xA55A).unwrap();
+
+    assert_eq!(&page[..4], b"RCRD");
+    assert_eq!(
+        ntfs_journal::parse_log_record_page(&page),
+        Ok(ntfs_journal::LogRecordPage {
+            lsn: fields.lsn,
+            record,
+        })
+    );
+}
+
+#[test]
+fn rejects_record_pages_with_bad_fixups_or_multiple_pages() {
+    let fields = ntfs_journal::LogRecordFields {
+        lsn: 1,
+        previous_lsn: 0,
+        undo_next_lsn: 0,
+        client_id: *b"NTFS",
+        transaction_id: 1,
+        flags: 0,
+        client_data: &[1, 2, 3],
+    };
+    let record = ntfs_journal::encode_log_record(fields).unwrap();
+    let mut page = ntfs_journal::encode_log_record_page(&record, 0xA55A).unwrap();
+
+    page[510] = 0;
+    assert_eq!(
+        ntfs_journal::parse_log_record_page(&page),
+        Err(ntfs_journal::Error::InvalidFixup)
+    );
+
+    let mut page = ntfs_journal::encode_log_record_page(&record, 0xA55A).unwrap();
+    page[20..22].copy_from_slice(&2u16.to_le_bytes());
+    assert_eq!(
+        ntfs_journal::parse_log_record_page(&page),
+        Err(ntfs_journal::Error::InvalidRecordPage)
+    );
+
+    let multi_page_record =
+        ntfs_journal::encode_log_record(ntfs_journal::LogRecordFields { flags: 1, ..fields })
+            .unwrap();
+    assert_eq!(
+        ntfs_journal::encode_log_record_page(&multi_page_record, 0xA55A),
+        Err(ntfs_journal::Error::InvalidRecordPage)
+    );
+}

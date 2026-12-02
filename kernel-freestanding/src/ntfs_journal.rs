@@ -8,10 +8,15 @@
 use alloc::vec::Vec;
 
 const SECTOR_SIZE: usize = 512;
+const LOG_PAGE_SIZE: usize = 4096;
 const RESTART_HEADER_SIZE: usize = 32;
 const RESTART_AREA_SIZE: usize = 48;
 const LOG_CLIENT_RECORD_SIZE: usize = 0xa0;
 const LOG_RECORD_HEADER_SIZE: usize = 0x30;
+const LOG_RECORD_PAGE_HEADER_SIZE: usize = 0x28;
+const LOG_RECORD_PAGE_DATA_OFFSET: usize = 0x40;
+const LOG_RECORD_PAGE_END: u32 = 1;
+const LOG_RECORD_MULTI_PAGE: u16 = 1;
 const LFS_CLIENT_RECORD: u32 = 1;
 const VOLUME_IS_CLEAN: u16 = 0x0002;
 
@@ -28,6 +33,7 @@ pub enum Error {
     TruncatedRecord,
     RecordTooLarge,
     AllocationFailed,
+    InvalidRecordPage,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -58,6 +64,12 @@ pub struct LogRecord<'a> {
     pub transaction_id: u32,
     pub flags: u16,
     pub client_data: &'a [u8],
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LogRecordPage {
+    pub lsn: u64,
+    pub record: Vec<u8>,
 }
 
 fn le16(bytes: &[u8], offset: usize) -> Result<u16, Error> {
@@ -153,6 +165,147 @@ pub fn parse_log_record(bytes: &[u8]) -> Result<LogRecord<'_>, Error> {
         flags: le16(bytes, 40)?,
         client_data,
     })
+}
+
+/// Encodes one complete client record in a USA-protected 4 KiB `RCRD` page.
+///
+/// This builds an in-memory page only. It does not allocate an LSN, update the
+/// restart area, append to `$LogFile`, or make home-metadata writes safe.
+pub fn encode_log_record_page(record: &[u8], update_sequence: u16) -> Result<Vec<u8>, Error> {
+    let parsed = parse_log_record(record)?;
+    if parsed.flags & LOG_RECORD_MULTI_PAGE != 0 {
+        return Err(Error::InvalidRecordPage);
+    }
+    let record_len = LOG_RECORD_HEADER_SIZE
+        .checked_add(parsed.client_data.len())
+        .ok_or(Error::RecordTooLarge)?;
+    if record_len != record.len() {
+        return Err(Error::InvalidRecordPage);
+    }
+
+    let aligned_record_len = record_len.checked_add(7).ok_or(Error::RecordTooLarge)? & !7;
+    let next_record_offset = LOG_RECORD_PAGE_DATA_OFFSET
+        .checked_add(aligned_record_len)
+        .ok_or(Error::RecordTooLarge)?;
+    if next_record_offset > LOG_PAGE_SIZE || next_record_offset > usize::from(u16::MAX) {
+        return Err(Error::RecordTooLarge);
+    }
+
+    let usa_count = LOG_PAGE_SIZE / SECTOR_SIZE + 1;
+    let usa_end = LOG_RECORD_PAGE_HEADER_SIZE
+        .checked_add(usa_count.checked_mul(2).ok_or(Error::InvalidFixup)?)
+        .ok_or(Error::InvalidFixup)?;
+    if usa_end > LOG_RECORD_PAGE_DATA_OFFSET {
+        return Err(Error::InvalidFixup);
+    }
+
+    let mut page = Vec::new();
+    page.try_reserve_exact(LOG_PAGE_SIZE)
+        .map_err(|_| Error::AllocationFailed)?;
+    page.resize(LOG_PAGE_SIZE, 0);
+
+    page[0..4].copy_from_slice(b"RCRD");
+    page[4..6].copy_from_slice(&(LOG_RECORD_PAGE_HEADER_SIZE as u16).to_le_bytes());
+    page[6..8].copy_from_slice(&(usa_count as u16).to_le_bytes());
+    page[8..16].copy_from_slice(&parsed.lsn.to_le_bytes());
+    page[16..20].copy_from_slice(&LOG_RECORD_PAGE_END.to_le_bytes());
+    page[20..22].copy_from_slice(&1u16.to_le_bytes());
+    page[22..24].copy_from_slice(&1u16.to_le_bytes());
+    page[24..26].copy_from_slice(&(next_record_offset as u16).to_le_bytes());
+    page[32..40].copy_from_slice(&parsed.lsn.to_le_bytes());
+    page[LOG_RECORD_PAGE_DATA_OFFSET..LOG_RECORD_PAGE_DATA_OFFSET + record_len]
+        .copy_from_slice(record);
+
+    page[LOG_RECORD_PAGE_HEADER_SIZE..LOG_RECORD_PAGE_HEADER_SIZE + 2]
+        .copy_from_slice(&update_sequence.to_le_bytes());
+    for sector in 1..usa_count {
+        let trailer = sector
+            .checked_mul(SECTOR_SIZE)
+            .and_then(|start| start.checked_sub(2))
+            .ok_or(Error::InvalidFixup)?;
+        let usa_entry = LOG_RECORD_PAGE_HEADER_SIZE + sector * 2;
+        let original = [page[trailer], page[trailer + 1]];
+        page[usa_entry..usa_entry + 2].copy_from_slice(&original);
+        page[trailer..trailer + 2].copy_from_slice(&update_sequence.to_le_bytes());
+    }
+
+    Ok(page)
+}
+
+/// Validates a single-record `RCRD` page and returns its deprotected record.
+pub fn parse_log_record_page(page: &[u8]) -> Result<LogRecordPage, Error> {
+    if page.len() != LOG_PAGE_SIZE || &page[..4] != b"RCRD" {
+        return Err(Error::InvalidRecordPage);
+    }
+
+    let usa_offset = usize::from(le16(page, 4)?);
+    let usa_count = usize::from(le16(page, 6)?);
+    let expected_usa_count = LOG_PAGE_SIZE / SECTOR_SIZE + 1;
+    let usa_end = usa_offset
+        .checked_add(usa_count.checked_mul(2).ok_or(Error::InvalidFixup)?)
+        .ok_or(Error::InvalidFixup)?;
+    if usa_offset != LOG_RECORD_PAGE_HEADER_SIZE
+        || usa_count != expected_usa_count
+        || usa_end > LOG_RECORD_PAGE_DATA_OFFSET
+    {
+        return Err(Error::InvalidFixup);
+    }
+
+    let update_sequence = le16(page, usa_offset)?;
+    let mut deprotected = Vec::new();
+    deprotected
+        .try_reserve_exact(page.len())
+        .map_err(|_| Error::AllocationFailed)?;
+    deprotected.extend_from_slice(page);
+    for sector in 1..usa_count {
+        let trailer = sector
+            .checked_mul(SECTOR_SIZE)
+            .and_then(|start| start.checked_sub(2))
+            .ok_or(Error::InvalidFixup)?;
+        if le16(page, trailer)? != update_sequence {
+            return Err(Error::InvalidFixup);
+        }
+        let usa_entry = usa_offset + sector * 2;
+        deprotected[trailer..trailer + 2].copy_from_slice(&page[usa_entry..usa_entry + 2]);
+    }
+
+    if le32(&deprotected, 16)? != LOG_RECORD_PAGE_END
+        || le16(&deprotected, 20)? != 1
+        || le16(&deprotected, 22)? != 1
+    {
+        return Err(Error::InvalidRecordPage);
+    }
+    let next_record_offset = usize::from(le16(&deprotected, 24)?);
+    if next_record_offset < LOG_RECORD_PAGE_DATA_OFFSET
+        || next_record_offset > LOG_PAGE_SIZE
+        || next_record_offset % 8 != 0
+    {
+        return Err(Error::InvalidRecordPage);
+    }
+
+    let record_area = &deprotected[LOG_RECORD_PAGE_DATA_OFFSET..next_record_offset];
+    let parsed = parse_log_record(record_area)?;
+    if parsed.flags & LOG_RECORD_MULTI_PAGE != 0 {
+        return Err(Error::InvalidRecordPage);
+    }
+    let record_len = LOG_RECORD_HEADER_SIZE
+        .checked_add(parsed.client_data.len())
+        .ok_or(Error::RecordTooLarge)?;
+    let aligned_record_len = record_len.checked_add(7).ok_or(Error::RecordTooLarge)? & !7;
+    if LOG_RECORD_PAGE_DATA_OFFSET + aligned_record_len != next_record_offset {
+        return Err(Error::InvalidRecordPage);
+    }
+    let lsn = le64(&deprotected, 8)?;
+    if parsed.lsn != lsn || le64(&deprotected, 32)? != lsn {
+        return Err(Error::InvalidRecordPage);
+    }
+
+    let mut record = Vec::new();
+    record
+        .try_reserve_exact(record_len)
+        .map_err(|_| Error::AllocationFailed)?;
+    record.extend_from_slice(&record_area[..record_len]);
+    Ok(LogRecordPage { lsn, record })
 }
 
 /// Parses and validates one complete `RSTR` restart page.
