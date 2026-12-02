@@ -14,6 +14,7 @@ mod partition;
 mod ps2;
 mod storage;
 mod ntfs;
+mod ntfs_journal;
 mod ntfs_safety;
 
 use alphaos_syscall_abi as syscall;
@@ -4438,7 +4439,8 @@ fn syscall_access(path_ptr: u64, path_len: u64, _mode: u64) -> SyscallResult {
     if rlen == 1 && resolved[0] == b'/' { return SyscallResult::success(0); }
     match ntfs_metadata_for_path(&resolved[..rlen]) {
         Ok(Some(_)) => SyscallResult::success(0),
-        Ok(None) if find_fs(&resolved, rlen).is_some() => SyscallResult::success(0),
+        // A mounted NTFS volume is the root VFS.  Do not expose an embedded
+        // RAMFS asset merely because the NTFS lookup missed.
         Ok(None) => syscall_error(syscall::ENOENT),
         Err(error) => syscall_error(error),
     }
@@ -5161,6 +5163,7 @@ fn syscall_file_stat_path(path_ptr: u64, path_len: u64, stat_ptr: u64) -> syscal
                 Err(e) => syscall_error(e),
             };
         }
+        Ok(None) if ntfs::is_mounted() => return syscall_error(syscall::ENOENT),
         Ok(None) => {}
         Err(error) => return syscall_error(error),
     }
@@ -5576,6 +5579,7 @@ fn sc_path_exists(arg0: u64, arg1: u64) -> syscall::SyscallResult {
     }
     match ntfs_metadata_for_path(&resolved[..length]) {
         Ok(Some(_)) => syscall::SyscallResult::success(1),
+        Ok(None) if ntfs::is_mounted() => syscall::SyscallResult::success(0),
         Ok(None) => syscall::SyscallResult::success(if find_fs(&resolved, length).is_some() {
             1
         } else {
@@ -5598,6 +5602,7 @@ fn sc_path_is_dir(arg0: u64, arg1: u64) -> syscall::SyscallResult {
     }
     match ntfs_metadata_for_path(&resolved[..length]) {
         Ok(Some((_, is_dir))) => syscall::SyscallResult::success(if is_dir { 1 } else { 0 }),
+        Ok(None) if ntfs::is_mounted() => syscall::SyscallResult::success(0),
         Ok(None) => match find_fs(&resolved, length) {
             Some(index) => with_fs(|fs| {
                 syscall::SyscallResult::success(if fs[index].is_dir { 1 } else { 0 })
@@ -5618,6 +5623,7 @@ fn sc_path_is_file(arg0: u64, arg1: u64) -> syscall::SyscallResult {
     let length = resolved_len(&resolved);
     match ntfs_metadata_for_path(&resolved[..length]) {
         Ok(Some((_, is_dir))) => syscall::SyscallResult::success(if is_dir { 0 } else { 1 }),
+        Ok(None) if ntfs::is_mounted() => syscall::SyscallResult::success(0),
         Ok(None) => match find_fs(&resolved, length) {
             Some(index) => with_fs(|fs| {
                 syscall::SyscallResult::success(if fs[index].is_dir { 0 } else { 1 })
@@ -5635,6 +5641,7 @@ fn sc_file_size_path(arg0: u64, arg1: u64) -> syscall::SyscallResult {
     match ntfs_metadata_for_path(&r[..l]) {
         Ok(Some((_, true))) => return syscall_error(syscall::EINVAL),
         Ok(Some((size, false))) => return syscall::SyscallResult::success(size),
+        Ok(None) if ntfs::is_mounted() => return syscall_error(syscall::ENOENT),
         Ok(None) => {}
         Err(error) => return syscall_error(error),
     }
@@ -5781,6 +5788,7 @@ fn sc_file_read_all(arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> syscall::Sysc
             }
             return syscall::SyscallResult::success(offset as u64);
         }
+        Ok(None) if ntfs::is_mounted() => return syscall_error(syscall::ENOENT),
         Ok(None) => {}
         Err(error) => return syscall_error(error),
     }
@@ -5826,6 +5834,9 @@ fn sc_dir_list_count(arg0: u64, arg1: u64) -> syscall::SyscallResult {
             Ok(count) => syscall::SyscallResult::success(count as u64),
             Err(error) => syscall_error(ntfs_errno(error)),
         };
+    }
+    if ntfs::is_mounted() {
+        return syscall_error(syscall::ENOENT);
     }
     let mut c=0u64; with_fs(|fs|{ for i in 0..MAX_FS_FILES{ if !fs[i].used{continue;} if l==1 && r[0]==b'/'{ if fs[i].name_len>0{c+=1;} continue;} if fs[i].name_len>l+1 && fs[i].name[..l]==r[..l] && fs[i].name[l]==b'/'{ let rest=&fs[i].name[l+1..fs[i].name_len]; if !rest.iter().any(|&b|b==b'/'){c+=1;} } } }); syscall::SyscallResult::success(c)
 }
