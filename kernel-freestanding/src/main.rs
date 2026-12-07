@@ -3,8 +3,6 @@
 
 extern crate alloc;
 
-#[path = "../../kernel/src/font.rs"]
-#[allow(dead_code, unsafe_op_in_unsafe_fn)]
 mod font;
 mod elf;
 mod input;
@@ -15,6 +13,7 @@ mod ps2;
 mod storage;
 mod ntfs;
 mod ntfs_journal;
+mod ntfs_journal_writer;
 mod ntfs_safety;
 
 use alphaos_syscall_abi as syscall;

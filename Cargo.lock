@@ -10,13 +10,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "alphaos-kernel"
-version = "0.2.0"
-dependencies = [
- "uefi",
-]
-
-[[package]]
 name = "bit_field"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

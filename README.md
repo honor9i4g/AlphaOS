@@ -346,20 +346,12 @@ signed with keys trusted by firmware.
 
 ```text
 bootloader/
-  src/main.rs                 UEFI boot menu; classic/Limine/Windows entries
-kernel/
-  src/main.rs                 Existing UEFI kernel entry point
-  src/font.rs                 Built-in bitmap font
-  src/commands.rs             Shell command dispatcher
-  src/commands/               Command groups
-  src/port.rs                 x86 I/O-port access
-  src/shell.rs                Keyboard input and command shell
-  src/timer.rs                PIT counter
-  src/video.rs                Framebuffer drawing helpers
+  src/main.rs                 UEFI boot menu; Limine/Windows entries
 kernel-freestanding/
   src/main.rs                 Freestanding kernel, syscall dispatch, M1 exec path
   src/storage.rs              ATA PIO primary-channel block-device driver
   src/keyboard.rs             PS/2 keyboard/input queue
+  src/font.rs                 Built-in bitmap font
   linker-x86_64.ld            x86-64 kernel ELF linker layout
   syscall-abi/                Shared syscall ABI IDs/metadata/tests
   limine.conf                 Limine boot entry

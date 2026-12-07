@@ -3,7 +3,6 @@
 
 extern crate alloc;
 
-use alloc::vec::Vec;
 use core::time::Duration;
 use uefi::prelude::*;
 use uefi::proto::BootPolicy;
@@ -12,16 +11,12 @@ use uefi::proto::console::text::{Key, ScanCode};
 use uefi::proto::device_path::DevicePath;
 use uefi::proto::device_path::build::{self, DevicePathBuilder};
 use uefi::proto::loaded_image::LoadedImage;
-use uefi::proto::media::file::{File, FileAttribute, FileMode, FileType};
 
-const KERNEL_PATH: &uefi::CStr16 = uefi::cstr16!("\\EFI\\BOOT\\ALPHAKRN.EFI");
 const LIMINE_PATH: &uefi::CStr16 = uefi::cstr16!("\\EFI\\BOOT\\LIMINE.EFI");
 const WINDOWS_BOOT_MANAGER_PATH: &uefi::CStr16 =
     uefi::cstr16!("\\EFI\\Microsoft\\Boot\\bootmgfw.efi");
-const READ_CHUNK_SIZE: usize = 8192;
-const MAX_KERNEL_SIZE: usize = 32 * 1024 * 1024;
 const MENU_TIMEOUT_TICKS: u64 = 50;
-const BOOT_ENTRY_COUNT: usize = 3;
+const BOOT_ENTRY_COUNT: usize = 2;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wcslen(string: *const u16) -> usize {
@@ -61,7 +56,6 @@ fn main() -> Status {
 
 #[derive(Clone, Copy)]
 enum BootEntry {
-    Classic,
     Freestanding,
     Windows,
 }
@@ -102,11 +96,9 @@ fn boot_menu() -> uefi::Result<BootEntry> {
                 return Ok(selected.into());
             }
             Some(Key::Printable(character))
-                if character == '1' || character == '2' || character == '3' =>
+                if character == '1' || character == '2' =>
             {
                 return Ok(if character == '1' {
-                    BootEntry::Classic
-                } else if character == '2' {
                     BootEntry::Freestanding
                 } else {
                     BootEntry::Windows
@@ -121,7 +113,7 @@ fn boot_menu() -> uefi::Result<BootEntry> {
         }
 
         if countdown_active && ticks >= MENU_TIMEOUT_TICKS {
-            return Ok(BootEntry::Classic);
+            return Ok(BootEntry::Freestanding);
         }
 
         uefi::boot::stall(Duration::from_millis(100));
@@ -134,8 +126,7 @@ fn boot_menu() -> uefi::Result<BootEntry> {
 impl From<usize> for BootEntry {
     fn from(index: usize) -> Self {
         match index {
-            0 => Self::Classic,
-            1 => Self::Freestanding,
+            0 => Self::Freestanding,
             _ => Self::Windows,
         }
     }
@@ -148,24 +139,20 @@ fn render_menu(selected: usize, countdown: Option<u64>) -> uefi::Result<()> {
     uefi::println!("+--------------------------------------------------+");
     uefi::println!();
     uefi::println!(
-        "{} 1. AlphaOS Classic (UEFI kernel)",
+        "{} 1. AlphaOS Next (freestanding, via Limine)",
         if selected == 0 { ">" } else { " " }
     );
     uefi::println!(
-        "{} 2. AlphaOS Next (freestanding, via Limine)",
+        "{} 2. Windows Boot Manager (optional)",
         if selected == 1 { ">" } else { " " }
     );
-    uefi::println!(
-        "{} 3. Windows Boot Manager (optional)",
-        if selected == 2 { ">" } else { " " }
-    );
     uefi::println!();
-    uefi::println!("Use Up/Down and Enter, or press 1, 2, or 3.");
-    uefi::println!("Option 2 needs LIMINE.EFI, limine.conf and the kernel on this ESP.");
-    uefi::println!("Option 3 needs Windows at EFI\\Microsoft\\Boot\\bootmgfw.efi.");
+    uefi::println!("Use Up/Down and Enter, or press 1 or 2.");
+    uefi::println!("Option 1 needs LIMINE.EFI, limine.conf and the kernel on this ESP.");
+    uefi::println!("Option 2 needs Windows at EFI\\Microsoft\\Boot\\bootmgfw.efi.");
     match countdown {
         Some(seconds) => {
-            uefi::println!("Starting AlphaOS Classic in {} seconds...", seconds);
+            uefi::println!("Starting AlphaOS Next in {} seconds...", seconds);
         }
         None => {
             uefi::println!("Automatic boot paused. Choose an entry and press Enter.");
@@ -177,24 +164,6 @@ fn render_menu(selected: usize, countdown: Option<u64>) -> uefi::Result<()> {
 
 fn boot_entry(entry: BootEntry) -> Result<(), &'static str> {
     let kernel_handle = match entry {
-        BootEntry::Classic => {
-            uefi::println!("AlphaOS boot manager: loading the classic kernel...");
-            let kernel = read_kernel()?;
-            uefi::boot::load_image(
-                uefi::boot::image_handle(),
-                uefi::boot::LoadImageSource::FromBuffer {
-                    buffer: &kernel,
-                    file_path: None,
-                },
-            )
-            .map_err(|error| {
-                uefi::println!(
-                    "AlphaOS boot manager: kernel image load failed: {:?}",
-                    error
-                );
-                "could not load the classic kernel"
-            })?
-        }
         BootEntry::Freestanding => {
             uefi::println!("AlphaOS boot manager: loading Limine...");
             load_efi_image_from_esp(LIMINE_PATH)?
@@ -284,48 +253,4 @@ fn clear_firmware_screen() {
     unsafe {
         core::ptr::write_bytes(framebuffer.as_mut_ptr(), 0, framebuffer.size());
     }
-}
-
-fn read_kernel() -> Result<Vec<u8>, &'static str> {
-    let image_handle = uefi::boot::image_handle();
-    let mut filesystem =
-        uefi::boot::get_image_file_system(image_handle).map_err(|_| "cannot access boot volume")?;
-    let mut root = filesystem
-        .open_volume()
-        .map_err(|_| "cannot open the ESP root directory")?;
-    let file = root
-        .open(KERNEL_PATH, FileMode::Read, FileAttribute::empty())
-        .map_err(|_| "kernel file not found at \\EFI\\BOOT\\ALPHAKRN.EFI")?;
-
-    let mut kernel_file = match file.into_type().map_err(|_| "cannot inspect kernel file")? {
-        FileType::Regular(file) => file,
-        FileType::Dir(_) => return Err("kernel path points to a directory"),
-    };
-
-    let mut kernel = Vec::new();
-    let mut chunk = [0u8; READ_CHUNK_SIZE];
-    loop {
-        let read = kernel_file
-            .read(&mut chunk)
-            .map_err(|_| "failed while reading kernel file")?;
-        if read == 0 {
-            break;
-        }
-        let new_len = kernel
-            .len()
-            .checked_add(read)
-            .ok_or("kernel file size overflow")?;
-        if new_len > MAX_KERNEL_SIZE {
-            return Err("kernel image exceeds the 32 MiB size limit");
-        }
-        kernel
-            .try_reserve(read)
-            .map_err(|_| "not enough memory to load the kernel")?;
-        kernel.extend_from_slice(&chunk[..read]);
-    }
-
-    if kernel.is_empty() {
-        return Err("kernel image is empty");
-    }
-    Ok(kernel)
 }
