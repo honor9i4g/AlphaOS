@@ -7,18 +7,18 @@
 
 use alloc::vec::Vec;
 
-const SECTOR_SIZE: usize = 512;
-const LOG_PAGE_SIZE: usize = 4096;
-const RESTART_HEADER_SIZE: usize = 32;
-const RESTART_AREA_SIZE: usize = 48;
-const LOG_CLIENT_RECORD_SIZE: usize = 0xa0;
-const LOG_RECORD_HEADER_SIZE: usize = 0x30;
-const LOG_RECORD_PAGE_HEADER_SIZE: usize = 0x28;
-const LOG_RECORD_PAGE_DATA_OFFSET: usize = 0x40;
-const LOG_RECORD_PAGE_END: u32 = 1;
-const LOG_RECORD_MULTI_PAGE: u16 = 1;
-const LFS_CLIENT_RECORD: u32 = 1;
-const VOLUME_IS_CLEAN: u16 = 0x0002;
+pub const SECTOR_SIZE: usize = 512;
+pub const LOG_PAGE_SIZE: usize = 4096;
+pub const RESTART_HEADER_SIZE: usize = 32;
+pub const RESTART_AREA_SIZE: usize = 48;
+pub const LOG_CLIENT_RECORD_SIZE: usize = 0xa0;
+pub const LOG_RECORD_HEADER_SIZE: usize = 0x30;
+pub const LOG_RECORD_PAGE_HEADER_SIZE: usize = 0x28;
+pub const LOG_RECORD_PAGE_DATA_OFFSET: usize = 0x40;
+pub const LOG_RECORD_PAGE_END: u32 = 1;
+pub const LOG_RECORD_MULTI_PAGE: u16 = 1;
+pub const LFS_CLIENT_RECORD: u32 = 1;
+pub const VOLUME_IS_CLEAN: u16 = 0x0002;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {

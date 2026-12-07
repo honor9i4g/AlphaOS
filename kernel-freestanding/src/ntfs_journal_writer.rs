@@ -5,11 +5,12 @@
 //! transaction tracking, and redo/undo record encoding for NTFS operations.
 
 use alloc::vec::Vec;
+use alloc::vec;
 use alloc::string::String;
 use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::ntfs_journal::{LogRecordFields, LogRecordPage, encode_log_record_page, parse_log_record_page, LOG_PAGE_SIZE, LOG_RECORD_HEADER_SIZE, LFS_CLIENT_RECORD, SECTOR_SIZE, Error};
+use crate::ntfs_journal::{LogRecordFields, encode_log_record_page, LOG_PAGE_SIZE, LOG_RECORD_HEADER_SIZE, LFS_CLIENT_RECORD, SECTOR_SIZE, Error};
 
 /// NTFS log operation codes (from Linux ntfs3)
 #[repr(u16)]
@@ -327,7 +328,7 @@ impl NtfsJournalWriter {
             name_bytes: 16,
             name: [0; 64],
         };
-        client.name[0..4].copy_from_slice(&[b'N', b'T', b'F', b'S']);
+        client.name[0..4].copy_from_slice(&[b'N' as u16, b'T' as u16, b'F' as u16, b'S' as u16]);
         restart_area.clients.push(client);
 
         Ok(Self {
@@ -377,7 +378,7 @@ impl NtfsJournalWriter {
 
     /// Convert file offset to LSN
     pub fn vbo_to_lsn(&self, vbo: u32, seq: u64) -> u64 {
-        ((vbo >> 3) + (seq << self.file_data_bits())) as u64
+        ((vbo as u64 >> 3) + (seq << self.file_data_bits())) as u64
     }
 
     fn file_data_bits(&self) -> u32 {
@@ -621,7 +622,8 @@ pub struct LogPageWriter {
 impl LogPageWriter {
     /// Create a new empty log page
     pub fn new(update_sequence: u16) -> Self {
-        let mut page = vec![0u8; LOG_PAGE_SIZE];
+        let mut page = Vec::new();
+        page.resize(LOG_PAGE_SIZE, 0);
         page[0..4].copy_from_slice(b"RCRD");
         page[4..6].copy_from_slice(&(0x28u16).to_le_bytes());
         page[6..8].copy_from_slice(&9u16.to_le_bytes()); // USA count for 4KB page
