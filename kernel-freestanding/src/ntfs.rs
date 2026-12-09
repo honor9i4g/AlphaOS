@@ -147,10 +147,6 @@ pub fn mount_read_only() -> Result<(), MountError> {
     }
     let total_clusters =
         boot_record.total_sectors / u64::from(boot_record.sectors_per_cluster);
-    let bitmap_bytes = total_clusters
-        .checked_add(7)
-        .ok_or(MountError::Ntfs(NtfsError::InvalidBootSector))?
-        / 8;
 
     let mut volume = NtfsVolume::mount(device)
         .map_err(MountError::Ntfs)?;
