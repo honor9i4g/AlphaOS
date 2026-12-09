@@ -34,6 +34,7 @@ pub enum Error {
     RecordTooLarge,
     AllocationFailed,
     InvalidRecordPage,
+    IoError,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
