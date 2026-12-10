@@ -1888,6 +1888,120 @@ extern "C" fn kmain() -> ! {
     }
     input::set_foreground_target(Some(USER_INPUT_TARGET));
     interrupts::enable_keyboard_irq();
+
+    // NTFS write/read/delete end-to-end test on the real disk image
+    {
+        use crate::ntfs::{mount_read_write, write_at, read_at, delete_file};
+        match mount_read_write() {
+            Ok(()) => {
+                let data = b"Hello NTFS!";
+                match write_at("/test.txt", 0, data) {
+                    Ok(_) => {
+                        let mut buf = [0u8; 12];
+                        match read_at("/test.txt", 0, &mut buf) {
+                            Ok((n, _)) if n == data.len() && &buf[..] == data => {
+                                draw_text(
+                                    address,
+                                    width,
+                                    height,
+                                    pitch,
+                                    pixel_format,
+                                    24,
+                                    200,
+                                    "NTFS write+read OK",
+                                    0x40,
+                                    0xFF,
+                                    0x40,
+                                );
+                            }
+                            _ => {
+                                draw_text(
+                                    address,
+                                    width,
+                                    height,
+                                    pitch,
+                                    pixel_format,
+                                    24,
+                                    200,
+                                    "NTFS read mismatch",
+                                    0xFF,
+                                    0x40,
+                                    0x40,
+                                );
+                                halt();
+                            }
+                        }
+                        match delete_file("/test.txt") {
+                            Ok(()) => {
+                                draw_text(
+                                    address,
+                                    width,
+                                    height,
+                                    pitch,
+                                    pixel_format,
+                                    24,
+                                    224,
+                                    "NTFS delete OK",
+                                    0x40,
+                                    0xFF,
+                                    0x40,
+                                );
+                            }
+                            Err(_) => {
+                                draw_text(
+                                    address,
+                                    width,
+                                    height,
+                                    pitch,
+                                    pixel_format,
+                                    24,
+                                    224,
+                                    "NTFS delete failed",
+                                    0xFF,
+                                    0x40,
+                                    0x40,
+                                );
+                                halt();
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        draw_text(
+                            address,
+                            width,
+                            height,
+                            pitch,
+                            pixel_format,
+                            24,
+                            200,
+                            "NTFS write failed",
+                            0xFF,
+                            0x40,
+                            0x40,
+                        );
+                        halt();
+                    }
+                }
+            }
+            Err(_) => {
+                draw_text(
+                    address,
+                    width,
+                    height,
+                    pitch,
+                    pixel_format,
+                    24,
+                    200,
+                    "NTFS mount failed",
+                    0xFF,
+                    0x40,
+                    0x40,
+                );
+                halt();
+            }
+        }
+    }
+
     if !queue_boot_self_test(BootSelfTest::CooperativeScheduler) {
         draw_scheduler_test_status(false);
         halt();
