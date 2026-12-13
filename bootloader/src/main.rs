@@ -105,9 +105,8 @@ fn boot_menu() -> uefi::Result<BootEntry> {
                 });
             }
             Some(_) => {
-                countdown_active = false;
-                render_menu(selected, None)?;
-                last_displayed = u64::MAX;
+                // Ignore stray/unrecognized input so a spurious serial byte
+                // cannot cancel the automatic boot countdown.
             }
             None => {}
         }

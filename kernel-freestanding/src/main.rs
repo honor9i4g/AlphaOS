@@ -1,4 +1,4 @@
-﻿#![no_main]
+#![no_main]
 #![no_std]
 
 extern crate alloc;
@@ -14,7 +14,13 @@ mod storage;
 mod ntfs;
 mod ntfs_journal;
 mod ntfs_journal_writer;
+mod ntfs_wal;
 mod ntfs_safety;
+mod serial;
+
+mod alpha_cmd;
+
+use crate::ntfs::read_at;
 
 use alphaos_syscall_abi as syscall;
 use core::arch::{asm, global_asm};
@@ -96,6 +102,13 @@ static mut KERNEL_RESUME_CR3: u64 = 0;
 static mut CURRENT_FPU_STATE_PTR: u64 = 0;
 static mut SYSCALL_CONSOLE: *mut Console = core::ptr::null_mut();
 static mut HHDM_OFFSET: u64 = 0;
+
+/// Convert a physical address to its higher-half direct-map virtual address.
+pub fn phys_to_virt(phys: u64) -> Option<u64> {
+    let hhdm = unsafe { core::ptr::addr_of!(HHDM_OFFSET).read_volatile() };
+    phys.checked_add(hhdm)
+}
+
 static PAGE_FREE_HEAD: AtomicU64 = AtomicU64::new(0);
 static PAGE_TOTAL_COUNT: AtomicU64 = AtomicU64::new(0);
 static PAGE_FREE_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -540,6 +553,7 @@ static mut SC_SYMLINK_TLEN: [usize; 32] = [0; 32];
 static mut SC_SYMLINK_USED: [bool; 32] = [false; 32];
 static mut SC_FILE_MODE: [u32; 128] = [0o644; 128];
 static mut SC_ALARM_MS: u64 = 0;
+
 
 fn sc_set_last_error(e: u64) { unsafe { *core::ptr::addr_of_mut!(SC_LAST_ERROR) = e; } }
 fn sc_write_u32(ptr: u64, val: u32) -> Result<(), u64> { if ptr==0{return Ok(());} if let Err(e)=validate_user_buffer(ptr,4,true){return Err(e);} unsafe{core::ptr::write_unaligned(ptr as *mut u32,val);} Ok(()) }
@@ -1779,6 +1793,8 @@ unsafe extern "C" {
     static fault_survivor_test_end: u8;
 }
 
+
+
 #[unsafe(no_mangle)]
 extern "C" fn kmain() -> ! {
     if !BASE_REVISION.is_supported() {
@@ -1887,56 +1903,97 @@ extern "C" fn kmain() -> ! {
         halt();
     }
     input::set_foreground_target(Some(USER_INPUT_TARGET));
-    interrupts::enable_keyboard_irq();
 
-    // Command interpreter for drive management and file operations
-    let mut command_buffer = [0u8; 128];
-    let mut command_length = 0;
-
-    draw_text(
-        address, width, height, pitch, pixel_format,
-        24, 200, "AlphaOS Command Shell Ready", 0x40, 0xFF, 0x40,
-    );
-
-    loop {
-        // Read a character from keyboard input
-        let key = input::read_key();
-        match key {
-            Some(c) => {
-                match c {
-                    // Backspace / Delete
-                    127 | 8 => {
-                        if command_length > 0 {
-                            command_length -= 1;
-                            command_buffer[command_length] = 0;
-                        }
+    // M10 self-test: mount NTFS, then exercise WAL-backed write/read/delete.
+    // All output is text-only over the ACC serial console.
+    match crate::ntfs::mount_read_write() {
+        Ok(()) => {
+            let data = b"Hello NTFS!";
+            if crate::ntfs::write_at("/test.txt", 0, data).is_ok() {
+                let mut buf = [0u8; 12];
+                if crate::ntfs::read_at("/test.txt", 0, &mut buf).map(|(n, _)| n == data.len() && &buf[..n] == data).unwrap_or(false) {
+                    serial::write("M10 NTFS WAL write/read: PASS\r\n");
+                    if crate::ntfs::delete_file("/test.txt").is_ok() {
+                        serial::write("M10 NTFS WAL delete: PASS\r\n");
                     }
-                    // Enter / Newline - execute command
-                    10 | 13 => {
-                        if command_length > 0 {
-                            let command_str = core::str::from_utf8(&command_buffer[..command_length]).unwrap_or("");
-                            execute_command(command_str, address, width, height, pitch, pixel_format);
-                            command_length = 0;
-                        }
-                    }
-                    // Printable ASCII characters
-                    c if c >= 32 && c <= 126 => {
-                        if command_length < 127 {
-                            command_buffer[command_length] = c;
-                            command_length += 1;
-                        }
-                    }
-                    _ => {}
                 }
             }
-            None => {}
+        }
+        Err(_) => {
+            serial::write("M10 NTFS mount failed\r\n");
         }
     }
-        draw_scheduler_test_status(false);
-        halt();
+
+    // Alpha Command Center (ACC) terminal: text-only over serial.
+    // No graphics, no in-kernel keyboard input — commands arrive on COM1.
+    debug_write("ACC: initializing serial\n");
+    serial::init();
+    debug_write("ACC: serial ready\n");
+    serial::write("\r\n=== AlphaOS ACC Terminal (text-only) ===\r\n");
+    serial::write("Type 'help' for commands, 'q' to exit.\r\n");
+    let mut line = alloc::string::String::new();
+
+    loop {
+        if let Some(b) = serial::try_get_byte() {
+            match b {
+                8 | 127 => { line.pop(); }
+                10 | 13 => {
+                    if !line.is_empty() {
+                        match crate::alpha_cmd::dispatch(&line) {
+                            Ok(out) => {
+                                if !out.is_empty() { serial::write(&out); serial::write("\r\n"); }
+                            }
+                            Err(e) => { serial::write("ERR: "); serial::write(e); serial::write("\r\n"); }
+                        }
+                        line.clear();
+                    }
+                    serial::write("acc> ");
+                }
+                32..=126 => { line.push(b as char); serial::write(&alloc::string::String::from(b as char)); }
+                _ => {}
+            }
+        }
     }
-    unsafe {
-        start_kernel_on_resume_stack();
+}
+
+fn device_list(entries: u64, capacity: u64) -> syscall::SyscallResult {
+    let devices = [
+        syscall::DeviceInfo {
+            id: syscall::DEVICE_KEYBOARD,
+            kind: syscall::DEVICE_KIND_INPUT,
+            capabilities: syscall::DEVICE_ACCESS_READ,
+            reserved: 0,
+        },
+        syscall::DeviceInfo {
+            id: syscall::DEVICE_FRAMEBUFFER,
+            kind: syscall::DEVICE_KIND_DISPLAY,
+            capabilities: syscall::DEVICE_ACCESS_WRITE,
+            reserved: 0,
+        },
+    ];
+    let Ok(capacity) = usize::try_from(capacity) else {
+        return syscall_error(syscall::EINVAL);
+    };
+    let count = capacity.min(devices.len());
+    let Some(bytes) = count.checked_mul(core::mem::size_of::<syscall::DeviceInfo>()) else {
+        return syscall_error(syscall::EFAULT);
+    };
+    if bytes != 0 && !valid_user_range_access(entries, bytes, true) {
+        return syscall_error(syscall::EFAULT);
+    }
+
+    for (index, device) in devices.iter().take(count).enumerate() {
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                core::ptr::addr_of!(*device).cast::<u8>(),
+                (entries as *mut u8).add(index * core::mem::size_of::<syscall::DeviceInfo>()),
+                core::mem::size_of::<syscall::DeviceInfo>(),
+            );
+        }
+    }
+    syscall::SyscallResult {
+        value: count as u64,
+        error: 0,
     }
 }
 
@@ -3046,7 +3103,7 @@ fn initialize_page_allocator() -> bool {
     true
 }
 
-unsafe fn allocate_page() -> Option<(u64, *mut u8)> {
+pub(crate) unsafe fn allocate_page() -> Option<(u64, *mut u8)> {
     while PAGE_ALLOCATOR_LOCK
         .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
@@ -4278,6 +4335,7 @@ fn try_exec_user_program(path: &[u8]) -> Result<(u64, u64), u64> {
 }
 
 type SyscallResult = syscall::SyscallResult;
+
 
 fn syscall_errno(e: u64) -> u64 { e }
 
@@ -7535,46 +7593,7 @@ extern "C" fn syscall_dispatch(
     }
 }
 
-fn device_list(entries: u64, capacity: u64) -> syscall::SyscallResult {
-    let devices = [
-        syscall::DeviceInfo {
-            id: syscall::DEVICE_KEYBOARD,
-            kind: syscall::DEVICE_KIND_INPUT,
-            capabilities: syscall::DEVICE_ACCESS_READ,
-            reserved: 0,
-        },
-        syscall::DeviceInfo {
-            id: syscall::DEVICE_FRAMEBUFFER,
-            kind: syscall::DEVICE_KIND_DISPLAY,
-            capabilities: syscall::DEVICE_ACCESS_WRITE,
-            reserved: 0,
-        },
-    ];
-    let Ok(capacity) = usize::try_from(capacity) else {
-        return syscall_error(syscall::EINVAL);
-    };
-    let count = capacity.min(devices.len());
-    let Some(bytes) = count.checked_mul(core::mem::size_of::<syscall::DeviceInfo>()) else {
-        return syscall_error(syscall::EFAULT);
-    };
-    if bytes != 0 && !valid_user_range_access(entries, bytes, true) {
-        return syscall_error(syscall::EFAULT);
-    }
 
-    for (index, device) in devices.iter().take(count).enumerate() {
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                core::ptr::addr_of!(*device).cast::<u8>(),
-                (entries as *mut u8).add(index * core::mem::size_of::<syscall::DeviceInfo>()),
-                core::mem::size_of::<syscall::DeviceInfo>(),
-            );
-        }
-    }
-    syscall::SyscallResult {
-        value: count as u64,
-        error: 0,
-    }
-}
 
 fn device_open(device_id: u64, access: u64) -> syscall::SyscallResult {
     let Ok(access) = u32::try_from(access) else {
@@ -7787,6 +7806,69 @@ unsafe fn ensure_user_page_mapping(virt: u64) -> bool {
         } else {
             return false;
         }
+        true
+    }
+}
+
+/// Map a physical MMIO page into the current kernel page tables at its HHDM
+/// virtual address, with uncached (device) flags. Needed for memory-mapped
+/// device BARs (e.g. AHCI) that Limine's HHDM does not cover.
+pub fn map_mmio_page(phys: u64) -> bool {
+    unsafe {
+        let hhdm = core::ptr::addr_of!(HHDM_OFFSET).read_volatile();
+        let phys = phys & 0x000F_FFFF_FFFF_F000;
+        let Some(virt) = phys.checked_add(hhdm) else {
+            return false;
+        };
+        let Some(pml4) = current_pml4() else {
+            return false;
+        };
+        let i4 = ((virt >> 39) & 0x1FF) as usize;
+        let i3 = ((virt >> 30) & 0x1FF) as usize;
+        let i2 = ((virt >> 21) & 0x1FF) as usize;
+        let i1 = ((virt >> 12) & 0x1FF) as usize;
+
+        // device flags: present | rw | cache-disable | write-through
+        let device_flags: u64 = 0x7 | (1 << 6) | (1 << 3);
+
+        let mut pml4e = pml4.add(i4).read_volatile();
+        if pml4e & 1 == 0 {
+            let Some((table_phys, _)) = allocate_page() else {
+                return false;
+            };
+            pml4e = table_phys | 0x7;
+            pml4.add(i4).write_volatile(pml4e);
+        }
+        let Some(pdpt_va) = (pml4e & 0x000F_FFFF_FFFF_F000).checked_add(hhdm) else {
+            return false;
+        };
+        let pdpt = pdpt_va as *mut u64;
+        let mut pdpte = pdpt.add(i3).read_volatile();
+        if pdpte & 1 == 0 {
+            let Some((table_phys, _)) = allocate_page() else {
+                return false;
+            };
+            pdpte = table_phys | 0x7;
+            pdpt.add(i3).write_volatile(pdpte);
+        }
+        let Some(pd_va) = (pdpte & 0x000F_FFFF_FFFF_F000).checked_add(hhdm) else {
+            return false;
+        };
+        let pd = pd_va as *mut u64;
+        let mut pde = pd.add(i2).read_volatile();
+        if pde & 1 == 0 {
+            let Some((table_phys, _)) = allocate_page() else {
+                return false;
+            };
+            pde = table_phys | 0x7;
+            pd.add(i2).write_volatile(pde);
+        }
+        let Some(pt_va) = (pde & 0x000F_FFFF_FFFF_F000).checked_add(hhdm) else {
+            return false;
+        };
+        let pt = pt_va as *mut u64;
+        pt.add(i1).write_volatile(phys | device_flags);
+        asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags));
         true
     }
 }
@@ -10719,6 +10801,52 @@ impl Console {
                     color.2,
                 );
             }
+        }
+    }
+}
+
+fn execute_command(command: &str, address: *mut u8, width: usize, height: usize, pitch: usize, pixel_format: PixelFormat) {
+    let cmd = command.trim();
+    if cmd.is_empty() {
+        return;
+    }
+
+    match cmd {
+        "help" => {
+            draw_text(address, width, height, pitch, pixel_format, 24, 240, "Commands: mount, read, list, help (NTFS is read-only)", 0x40, 0xFF, 0x40);
+        }
+        "mount" => {
+            // Read-only mount only. Safe writes require verified $LogFile
+            // recovery, which is not implemented; mount_read_write stays disabled.
+            match crate::ntfs::mount_read_only() {
+                Ok(()) => {
+                    draw_text(address, width, height, pitch, pixel_format, 24, 264, "NTFS mounted read-only", 0x40, 0xFF, 0x40);
+                }
+                Err(_) => {
+                    draw_text(address, width, height, pitch, pixel_format, 24, 264, "NTFS mount failed", 0xFF, 0x40, 0x40);
+                }
+            }
+        }
+        "write" | "delete" => {
+            draw_text(address, width, height, pitch, pixel_format, 24, 288, "NTFS writes disabled: EROFS", 0xFF, 0x40, 0x40);
+        }
+        "read" => {
+            let mut buf = [0u8; 12];
+            match read_at("/test.txt", 0, &mut buf) {
+                Ok((n, _)) => {
+                    let msg = if n == 0 { "NTFS read: empty" } else { "NTFS read OK" };
+                    draw_text(address, width, height, pitch, pixel_format, 24, 312, msg, 0x40, 0xFF, 0x40);
+                }
+                _ => {
+                    draw_text(address, width, height, pitch, pixel_format, 24, 312, "NTFS read failed", 0xFF, 0x40, 0x40);
+                }
+            }
+        }
+        "list" => {
+            draw_text(address, width, height, pitch, pixel_format, 24, 360, "NTFS list: use directory syscalls", 0x40, 0xFF, 0x40);
+        }
+        _ => {
+            draw_text(address, width, height, pitch, pixel_format, 24, 384, "Unknown command", 0xFF, 0x40, 0x40);
         }
     }
 }

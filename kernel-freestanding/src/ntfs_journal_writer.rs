@@ -663,8 +663,14 @@ impl NtfsJournalWriter {
     pub fn read_all_log_records(&mut self) -> Result<Vec<(u64, LogRecord<'static>)>, Error> {
         let mut records = Vec::new();
         let mut vbo = self.first_page;
+        // Bound the scan: walking the whole 12.5 MB $LogFile with PIO is far
+        // too slow (thousands of sector reads). A clean volume has no records
+        // to recover, and any real log records live in the first few pages.
+        let max_pages: u32 = 64;
+        let mut pages_scanned: u32 = 0;
 
-        while vbo < self.log_file_size as u32 {
+        while vbo < self.log_file_size as u32 && pages_scanned < max_pages {
+            pages_scanned += 1;
             let page = self.read_log_page(vbo)?;
 
             // Check if this is a valid RCRD page

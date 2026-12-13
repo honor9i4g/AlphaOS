@@ -129,6 +129,7 @@ fn reads_ntfs_volume_metadata_from_real_image() {
     assert!(sectors_per_cluster.is_power_of_two());
     assert!(cluster_size <= 64 * 1024);
     assert!(total_sectors > 0);
-    assert!(mft_lcn < total_sectors / u64::from(sectors_per_cluster));
-    assert!(mft_mirr_lcn < total_sectors / u64::from(sectors_per_cluster));
+    let sectors_per_cluster_u64 = sectors_per_cluster as u64;
+    assert!(mft_lcn < total_sectors / sectors_per_cluster_u64);
+    assert!(mft_mirr_lcn < total_sectors / sectors_per_cluster_u64);
 }

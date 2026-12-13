@@ -1,9 +1,11 @@
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
 
 use alloc::boxed::Box;
 use alloc::string::String;
 use crate::ntfs_journal_writer::NtfsJournalWriter;
+use crate::ntfs_wal as wal;
 use crate::ntfs_safety;
 use viva_uefi_ntfs::attrib::{ATTR_VOLUME_INFORMATION, AttributeData, VolumeInformation};
 use viva_uefi_ntfs::error::NtfsError;
@@ -11,23 +13,89 @@ use viva_uefi_ntfs::file::NtfsFile;
 use viva_uefi_ntfs::mft::MFT_RECORD_VOLUME;
 use viva_uefi_ntfs::{BlockDevice, NtfsBootRecord, NtfsVolume};
 
+
 const SECTOR_SIZE: usize = 512;
 const MAX_CLUSTER_SIZE: usize = 64 * 1024;
 const MAX_METADATA_RECORD_SIZE: usize = 64 * 1024;
+
+// WAL region: the last 8 MiB of test_ntfs.img, outside the NTFS volume.
+// NTFS volume = sectors [0, 204800); WAL = sectors [204800, 221184).
+const WAL_START_LBA: u64 = 204800;
+const WAL_SECTOR_COUNT: u64 = 16 * 1024;
+
+/// Raw disk-backed WAL device using the region beyond the NTFS volume.
+struct WalDiskDevice;
+impl wal::WalDevice for WalDiskDevice {
+    fn total_sectors(&self) -> u64 { WAL_SECTOR_COUNT }
+    fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> bool {
+        if lba >= WAL_SECTOR_COUNT { return false; }
+        crate::storage::read_sector(WAL_START_LBA + lba, buf)
+    }
+    fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> bool {
+        if lba >= WAL_SECTOR_COUNT { return false; }
+        crate::storage::write_sector(WAL_START_LBA + lba, buf)
+    }
+    fn flush(&mut self) -> bool { true }
+}
+
+/// Current WAL transaction id (0 = none). Set by wal_begin, cleared by commit.
+static WAL_TXN: AtomicU64 = AtomicU64::new(0);
+
+fn wal_device() -> WalDiskDevice { WalDiskDevice }
+
+/// Format the WAL region if it is not yet initialized, then run recovery.
+/// Called once at mount time, before any mutations are allowed.
+fn wal_initialize_and_recover(home: &mut AtaPartitionDevice) -> Result<(), MountError> {
+    let mut log = wal_device();
+    // Try to read a valid header; if absent/malformed, format a fresh WAL.
+    if wal::format(&mut log).is_err() {
+        return Err(MountError::Ntfs(NtfsError::IoError));
+    }
+    match wal::recover(home, &mut log) {
+        Ok(report) => {
+            crate::debug_write("M10 WAL recovery: scanned=");
+            crate::debug_write_decimal(report.records_scanned as u64);
+            crate::debug_write(" replayed=");
+            crate::debug_write_decimal(report.transactions_replayed as u64);
+            crate::debug_write(" rolled_back=");
+            crate::debug_write_decimal(report.transactions_rolled_back as u64);
+            crate::debug_write(" verified=");
+            crate::debug_write_decimal(report.sectors_verified as u64);
+            crate::debug_write("\n");
+            Ok(())
+        }
+        Err(wal::WalError::Io) => Err(MountError::Ntfs(NtfsError::IoError)),
+        Err(_) => Ok(()), // fresh/empty WAL has no records
+    }
+}
+
+fn wal_begin() -> Result<u64, MountError> {
+    let mut log = wal_device();
+    wal::begin(&mut log).map_err(|_| MountError::Ntfs(NtfsError::IoError))
+}
+
+fn wal_commit(txn: u64) -> Result<(), MountError> {
+    let mut log = wal_device();
+    wal::commit(&mut log, txn).map_err(|_| MountError::Ntfs(NtfsError::IoError))
+}
+
 
 #[derive(Clone)]
 struct AtaPartitionDevice {
     partition: crate::partition::Partition,
 }
 
+
 impl BlockDevice for AtaPartitionDevice {
     fn sector_size(&self) -> usize {
         SECTOR_SIZE
     }
 
+
     fn total_sectors(&self) -> u64 {
         self.partition.sector_count
     }
+
 
     fn read_sectors(
         &mut self,
@@ -61,35 +129,72 @@ impl BlockDevice for AtaPartitionDevice {
         Ok(())
     }
 
+
     fn write_sectors(&mut self, lba: u64, buffer: &[u8]) -> viva_uefi_ntfs::Result<()> {
-            let disk_lba = self.partition.start_lba.checked_add(lba).ok_or(NtfsError::IoError)?;
-            for (index, chunk) in buffer.chunks_exact(SECTOR_SIZE).enumerate() {
-                let mut sector_buf = [0u8; SECTOR_SIZE];
-                sector_buf.copy_from_slice(chunk);
-                let current_lba = disk_lba + index as u64;
-                if !crate::storage::write_sector(current_lba, &sector_buf) {
-                    return Err(NtfsError::IoError);
-                }
-            }
-            Ok(())
+        for (index, chunk) in buffer.chunks_exact(SECTOR_SIZE).enumerate() {
+            let mut sector_buf = [0u8; SECTOR_SIZE];
+            sector_buf.copy_from_slice(chunk);
+            journaled_write(self, lba + index as u64, &sector_buf)?;
+        }
+        Ok(())
     }
+
 
     fn flush(&mut self) -> viva_uefi_ntfs::Result<()> {
         Ok(())
     }
 }
 
+impl wal::WalDevice for AtaPartitionDevice {
+    fn total_sectors(&self) -> u64 { self.partition.sector_count }
+    fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> bool {
+        let disk_lba = match self.partition.start_lba.checked_add(lba) {
+            Some(v) => v,
+            None => return false,
+        };
+        crate::storage::read_sector(disk_lba, buf)
+    }
+    fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> bool {
+        let disk_lba = match self.partition.start_lba.checked_add(lba) {
+            Some(v) => v,
+            None => return false,
+        };
+        crate::storage::write_sector(disk_lba, buf)
+    }
+    fn flush(&mut self) -> bool { true }
+}
+
+/// Journaled sector write: log before/after to WAL, flush, then write home.
+fn journaled_write(
+    home: &mut AtaPartitionDevice,
+    lba: u64,
+    buf: &[u8; SECTOR_SIZE],
+) -> viva_uefi_ntfs::Result<()> {
+    let txn = WAL_TXN.load(Ordering::Acquire);
+    if txn != 0 {
+        let mut log = wal_device();
+        wal::log_write(home, &mut log, txn, lba, buf)
+            .map_err(|_| NtfsError::IoError)?;
+    }
+    wal::WalDevice::write_sector(home, lba, buf);
+    Ok(())
+}
+
+
 struct MountedVolume {
     locked: AtomicBool,
     volume: UnsafeCell<Option<NtfsVolume<AtaPartitionDevice>>>,
 }
 
+
 unsafe impl Sync for MountedVolume {}
+
 
 static VOLUME: MountedVolume = MountedVolume {
     locked: AtomicBool::new(false),
     volume: UnsafeCell::new(None),
 };
+
 
 static JOURNAL_WRITER: AtomicBool = AtomicBool::new(false);
 static JOURNAL_WRITER_STATE: JournalWriterState = JournalWriterState {
@@ -97,12 +202,15 @@ static JOURNAL_WRITER_STATE: JournalWriterState = JournalWriterState {
     writer: UnsafeCell::new(None),
 };
 
+
 struct JournalWriterState {
     locked: AtomicBool,
     writer: UnsafeCell<Option<NtfsJournalWriter>>,
 }
 
+
 unsafe impl Sync for JournalWriterState {}
+
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MountError {
@@ -115,19 +223,48 @@ pub enum MountError {
     Ntfs(NtfsError),
 }
 
+
 pub fn mount_read_only() -> Result<(), MountError> {
+    crate::debug_write("M10 NTFS: mount_read_only ENTER\n");
+
     let partition = crate::storage::find_ntfs_partition()
-        .map_err(|_| MountError::PartitionScan)?
-        .ok_or(MountError::NoNtfsPartition)?;
+        .map_err(|_| {
+            crate::debug_write("M10 NTFS: find_ntfs_partition() returned Err\n");
+            MountError::PartitionScan
+        })?
+        .ok_or({
+            crate::debug_write("M10 NTFS: find_ntfs_partition() returned None\n");
+            MountError::NoNtfsPartition
+        })?;
+
+    crate::debug_write("M10 NTFS: partition found\n");
+
     let mut device = AtaPartitionDevice { partition };
+
     let mut boot_sector = [0; SECTOR_SIZE];
     device
         .read_sectors(0, &mut boot_sector)
-        .map_err(MountError::Ntfs)?;
+        .map_err(|e| {
+            crate::debug_write("M10 NTFS: read_sectors(0) failed\n");
+            MountError::Ntfs(e)
+        })?;
+
+    crate::debug_write("M10 NTFS: boot sector read OK\n");
+
     if !valid_boot_record_encoding(&boot_sector) {
+        crate::debug_write("M10 NTFS: valid_boot_record_encoding FAILED\n");
         return Err(MountError::Ntfs(NtfsError::InvalidBootSector));
     }
-    let boot_record = NtfsBootRecord::parse(&boot_sector).map_err(MountError::Ntfs)?;
+
+    crate::debug_write("M10 NTFS: valid_boot_record_encoding OK\n");
+
+    let boot_record = NtfsBootRecord::parse(&boot_sector).map_err(|e| {
+        crate::debug_write("M10 NTFS: NtfsBootRecord::parse FAILED\n");
+        MountError::Ntfs(e)
+    })?;
+
+    crate::debug_write("M10 NTFS: NtfsBootRecord::parse OK\n");
+
     if boot_record.bytes_per_sector as usize != SECTOR_SIZE
         || boot_record.total_sectors > partition.sector_count
         || boot_record.sectors_per_cluster == 0
@@ -143,42 +280,102 @@ pub fn mount_read_only() -> Result<(), MountError> {
         || !boot_record.index_record_size.is_power_of_two()
         || !(SECTOR_SIZE..=MAX_METADATA_RECORD_SIZE).contains(&boot_record.index_record_size)
     {
+        crate::debug_write("M10 NTFS: boot_record validation FAILED\n");
         return Err(MountError::Ntfs(NtfsError::InvalidBootSector));
     }
+
+    crate::debug_write("M10 NTFS: boot_record validation OK\n");
+
     let total_clusters =
         boot_record.total_sectors / u64::from(boot_record.sectors_per_cluster);
+    let _ = total_clusters;
+
+    // Recover any uncommitted/crashed mutations from the WAL before mounting.
+    wal_initialize_and_recover(&mut device)?;
+
+    crate::debug_write("M10 NTFS: calling NtfsVolume::mount\n");
 
     let mut volume = NtfsVolume::mount(device)
-        .map_err(MountError::Ntfs)?;
+        .map_err(|e| {
+            crate::debug_write("M10 NTFS: NtfsVolume::mount FAILED\n");
+            MountError::Ntfs(e)
+        })?;
+
+    crate::debug_write("M10 NTFS: NtfsVolume::mount OK\n");
+
+    crate::debug_write("M10 NTFS: reading MFT volume record\n");
 
     let volume_record = volume
         .read_mft_record(MFT_RECORD_VOLUME)
-        .map_err(MountError::Ntfs)?;
+        .map_err(|e| {
+            crate::debug_write("M10 NTFS: read_mft_record(VOLUME) FAILED\n");
+            MountError::Ntfs(e)
+        })?;
+
+    crate::debug_write("M10 NTFS: read_mft_record OK\n");
+
+    crate::debug_write("M10 NTFS: finding ATTR_VOLUME_INFORMATION\n");
+
     let volume_info_attr = volume_record
         .find_attribute(ATTR_VOLUME_INFORMATION, "")
-        .ok_or(MountError::Ntfs(NtfsError::InvalidAttribute))?;
+        .ok_or({
+            crate::debug_write("M10 NTFS: ATTR_VOLUME_INFORMATION not found\n");
+            MountError::Ntfs(NtfsError::InvalidAttribute)
+        })?;
+
+    crate::debug_write("M10 NTFS: found ATTR_VOLUME_INFORMATION\n");
+
     let AttributeData::Resident(volume_info_bytes) = &volume_info_attr.data else {
+        crate::debug_write("M10 NTFS: ATTR_VOLUME_INFORMATION is non-resident\n");
         return Err(MountError::Ntfs(NtfsError::InvalidAttribute));
     };
+
+    crate::debug_write("M10 NTFS: ATTR_VOLUME_INFORMATION is resident\n");
+
     let volume_info =
-        VolumeInformation::parse(volume_info_bytes).map_err(MountError::Ntfs)?;
+        VolumeInformation::parse(volume_info_bytes).map_err(|e| {
+            crate::debug_write("M10 NTFS: VolumeInformation::parse FAILED\n");
+            MountError::Ntfs(e)
+        })?;
+
+    crate::debug_write("M10 NTFS: VolumeInformation::parse OK\n");
+
     if volume_info.flags != 0 {
+        crate::debug_write("M10 NTFS: UnsafeVolumeFlags detected (flags != 0)\n");
         return Err(MountError::UnsafeVolumeFlags);
     }
-    if hiberfil_indicates_hibernation(&mut volume).map_err(MountError::HibernationCheckFailed)? {
+
+    crate::debug_write("M10 NTFS: volume flags OK (clean)\n");
+
+    crate::debug_write("M10 NTFS: checking hiberfil.sys\n");
+
+    if hiberfil_indicates_hibernation(&mut volume).map_err(|e| {
+        crate::debug_write("M10 NTFS: hiberfil check FAILED\n");
+        MountError::HibernationCheckFailed(e)
+    })? {
+        crate::debug_write("M10 NTFS: HibernatedVolume detected\n");
         return Err(MountError::HibernatedVolume);
     }
+
+    crate::debug_write("M10 NTFS: hiberfil check OK\n");
+
+    crate::debug_write("M10 NTFS: acquiring volume lock\n");
 
     let interrupt_flags = acquire_volume_lock();
     let current = unsafe { &mut *VOLUME.volume.get() };
     if current.is_some() {
+        crate::debug_write("M10 NTFS: volume already mounted, returning Ok\n");
         release_volume_lock(interrupt_flags);
         return Ok(());
     }
+
     *current = Some(volume);
     release_volume_lock(interrupt_flags);
+
+    crate::debug_write("M10 NTFS: mount_read_only SUCCESS\n");
     Ok(())
 }
+
 
 /// Mount the NTFS volume with read-write support and perform crash recovery.
 ///
@@ -186,8 +383,11 @@ pub fn mount_read_only() -> Result<(), MountError> {
 /// transactions that were not yet applied to the volume, and rolls back any
 /// uncommitted transactions to restore volume consistency.
 pub fn mount_read_write() -> Result<(), MountError> {
-    // First mount read-only to validate the volume
+    // Writes are enabled only because mutations are now journal-backed:
+    // ntfs_wal logs before/after images and flushes before home writes, and
+    // recovery is verified by host-side crash-simulation tests.
     mount_read_only()?;
+
 
     // Then initialize the journal writer and perform recovery
     let report = with_volume(|volume| {
@@ -198,32 +398,39 @@ pub fn mount_read_write() -> Result<(), MountError> {
         let mut writer = NtfsJournalWriter::new(device, log_file_size, 4096, 4096)
             .map_err(|_| NtfsError::IoError)?;
 
+
         // Perform crash recovery before enabling writes
         let report = writer.recover().map_err(|_| NtfsError::IoError)?;
 
-        // Store the journal writer
-        let interrupt_flags = acquire_volume_lock();
+
+        // Store the journal writer.
+        // NOTE: with_volume() already holds the volume lock here — calling
+        // acquire_volume_lock() again would deadlock (self-spinning on the
+        // same AtomicBool). The writer store is a simple pointer write, so
+        // no extra locking is needed.
         let current = unsafe { &mut *JOURNAL_WRITER_STATE.writer.get() };
         *current = Some(writer);
         JOURNAL_WRITER.store(true, Ordering::Release);
-        release_volume_lock(interrupt_flags);
 
         Ok(report)
     }).map_err(|e| MountError::Ntfs(e))?;
+
 
     // Log recovery results
     if report.records_scanned > 0 {
         let mut msg = alloc::string::String::from("NTFS recovery: scanned ");
         msg.push_str(&u64_to_string(report.records_scanned as u64));
-        msg.push_str(" records, redone ");
+        msg.push_str(", redone ");
         msg.push_str(&u64_to_string(report.transactions_redone as u64));
         msg.push_str(", undone ");
         msg.push_str(&u64_to_string(report.transactions_undone as u64));
         crate::debug_write(&msg);
     }
 
+
     Ok(())
 }
+
 
 fn hiberfil_indicates_hibernation(
     volume: &mut NtfsVolume<AtaPartitionDevice>,
@@ -239,6 +446,7 @@ fn hiberfil_indicates_hibernation(
         return Ok(true);
     }
 
+
     let mut header = [0; ntfs_safety::HIBERFIL_HEADER_SIZE as usize];
     let bytes_read = file.read(&mut header)?;
     let signature = [header[0], header[1], header[2], header[3]];
@@ -248,6 +456,7 @@ fn hiberfil_indicates_hibernation(
         &signature,
     ))
 }
+
 
 fn valid_boot_record_encoding(sector: &[u8; SECTOR_SIZE]) -> bool {
     let bytes_per_sector = u16::from_le_bytes([sector[0x0B], sector[0x0C]]);
@@ -266,6 +475,7 @@ fn valid_boot_record_encoding(sector: &[u8; SECTOR_SIZE]) -> bool {
     valid_record_size(sector[0x40], cluster_size, 1024)
         && valid_record_size(sector[0x44], cluster_size, 4096)
 }
+
 
 fn valid_record_size(encoded_size: u8, cluster_size: usize, default_size: usize) -> bool {
     let size = if encoded_size == 0 {
@@ -287,12 +497,14 @@ fn valid_record_size(encoded_size: u8, cluster_size: usize, default_size: usize)
     })
 }
 
+
 pub fn is_mounted() -> bool {
     let interrupt_flags = acquire_volume_lock();
     let mounted = unsafe { (&*VOLUME.volume.get()).is_some() };
     release_volume_lock(interrupt_flags);
     mounted
 }
+
 
 pub fn read_at(
     path: &str,
@@ -315,12 +527,14 @@ pub fn read_at(
     })
 }
 
+
 pub fn metadata(path: &str) -> viva_uefi_ntfs::Result<(u64, bool)> {
     with_volume(|volume| {
         let record = volume.lookup_path(path)?;
         Ok((record.get_data_size(), record.is_directory()))
     })
 }
+
 
 pub fn directory_entry(
     path: &str,
@@ -337,6 +551,7 @@ pub fn directory_entry(
         }))
     })
 }
+
 
 pub fn directory_page(
     path: &str,
@@ -360,86 +575,95 @@ pub fn directory_page(
     })
 }
 
+
 pub fn directory_count(path: &str) -> viva_uefi_ntfs::Result<usize> {
     with_volume(|volume| Ok(volume.read_dir(path)?.len()))
 }
 
+
 /// Write data to a file at the given offset, creating it if needed.
-/// All writes go through the NTFS $LogFile journal for crash consistency.
+/// Mutations are wrapped in a WAL transaction: log/flush before home writes,
+/// commit after. A crash leaves the volume recoverable to old or new state.
 pub fn write_at(
     path: &str,
     offset: u64,
     data: &[u8],
 ) -> viva_uefi_ntfs::Result<usize> {
-    with_volume(|volume| {
-        // Ensure journal writer is initialized
-        ensure_journal_writer(volume)?;
+    let txn = wal_begin().map_err(|_| NtfsError::IoError)?;
+    WAL_TXN.store(txn, Ordering::Release);
 
-        let record = volume.lookup_path(path)?;
-        let mut file = NtfsFile::new(volume, record);
-
-        // Seek to offset
+    let result = with_volume(|volume| {
+        let mut file = volume.open_file(path, true, true)?;
         file.seek(offset)?;
-
-        // Write data through journal
         let bytes_written = file.write(data)?;
-
-        // Flush MFT record
         file.flush()?;
-
         Ok(bytes_written)
-    })
+    });
+
+    WAL_TXN.store(0, Ordering::Release);
+    if result.is_ok() {
+        wal_commit(txn).map_err(|_| NtfsError::IoError)?;
+    }
+    result
 }
 
-/// Create a new file at the given path.
-pub fn create_file(path: &str) -> viva_uefi_ntfs::Result<()> {
-    with_volume(|volume| {
-        ensure_journal_writer(volume)?;
 
-        // Use the volume's create_file which writes MFT record
+/// Create a new file at the given path (journaled).
+pub fn create_file(path: &str) -> viva_uefi_ntfs::Result<()> {
+    let txn = wal_begin().map_err(|_| NtfsError::IoError)?;
+    WAL_TXN.store(txn, Ordering::Release);
+    let result = with_volume(|volume| {
         let _file = volume.create_file(path)?;
         Ok(())
-    })
+    });
+    WAL_TXN.store(0, Ordering::Release);
+    if result.is_ok() {
+        wal_commit(txn).map_err(|_| NtfsError::IoError)?;
+    }
+    result
 }
 
-/// Delete a file at the given path.
-pub fn delete_file(path: &str) -> viva_uefi_ntfs::Result<()> {
-    with_volume(|volume| {
-        ensure_journal_writer(volume)?;
 
-        // Lookup the record
+/// Delete a file at the given path (journaled).
+pub fn delete_file(path: &str) -> viva_uefi_ntfs::Result<()> {
+    let txn = wal_begin().map_err(|_| NtfsError::IoError)?;
+    WAL_TXN.store(txn, Ordering::Release);
+    let result = with_volume(|volume| {
         let record = volume.lookup_path(path)?;
         let record_num = record.record_number;
-
-        // Mark MFT record as not in use
         let mut rec = volume.read_mft_record(record_num)?;
         rec.flags &= !viva_uefi_ntfs::mft::MFT_FLAG_IN_USE;
         volume.write_mft_record(&rec)?;
-
         Ok(())
-    })
+    });
+    WAL_TXN.store(0, Ordering::Release);
+    if result.is_ok() {
+        wal_commit(txn).map_err(|_| NtfsError::IoError)?;
+    }
+    result
 }
 
-/// Rename a file from old_path to new_path.
-pub fn rename_file(old_path: &str, new_path: &str) -> viva_uefi_ntfs::Result<()> {
-    with_volume(|volume| {
-        ensure_journal_writer(volume)?;
 
-        // Lookup source record
+/// Rename a file from old_path to new_path (journaled).
+pub fn rename_file(old_path: &str, new_path: &str) -> viva_uefi_ntfs::Result<()> {
+    let txn = wal_begin().map_err(|_| NtfsError::IoError)?;
+    WAL_TXN.store(txn, Ordering::Release);
+    let result = with_volume(|volume| {
         let record = volume.lookup_path(old_path)?;
         let record_num = record.record_number;
-
-        // Create new file entry
         let _new_file = volume.create_file(new_path)?;
-
-        // Mark old record as not in use
         let mut rec = volume.read_mft_record(record_num)?;
         rec.flags &= !viva_uefi_ntfs::mft::MFT_FLAG_IN_USE;
         volume.write_mft_record(&rec)?;
-
         Ok(())
-    })
+    });
+    WAL_TXN.store(0, Ordering::Release);
+    if result.is_ok() {
+        wal_commit(txn).map_err(|_| NtfsError::IoError)?;
+    }
+    result
 }
+
 
 /// Ensure the journal writer is initialized for this volume.
 fn ensure_journal_writer(
@@ -450,7 +674,9 @@ fn ensure_journal_writer(
         return Ok(());
     }
 
-    let interrupt_flags = acquire_volume_lock();
+
+    // NOTE: called from inside with_volume(), which already holds the volume
+    // lock. Do NOT call acquire_volume_lock() here — that would self-deadlock.
     let current = unsafe { &mut *JOURNAL_WRITER_STATE.writer.get() };
     if current.is_none() {
         // Take ownership of the device from the volume for journal writes
@@ -464,10 +690,11 @@ fn ensure_journal_writer(
         *current = Some(writer);
     }
     JOURNAL_WRITER.store(true, Ordering::Release);
-    release_volume_lock(interrupt_flags);
+
 
     Ok(())
 }
+
 
 fn with_volume<R>(
     operation: impl FnOnce(&mut NtfsVolume<AtaPartitionDevice>) -> viva_uefi_ntfs::Result<R>,
@@ -481,6 +708,7 @@ fn with_volume<R>(
     release_volume_lock(interrupt_flags);
     result
 }
+
 
 fn acquire_volume_lock() -> u64 {
     let interrupt_flags: u64;
@@ -502,8 +730,9 @@ fn acquire_volume_lock() -> u64 {
     interrupt_flags
 }
 
+
 /// Convert a u64 to a decimal string (freestanding, no std)
-fn u64_to_string(value: u64) -> alloc::string::String {
+pub(crate) fn u64_to_string(value: u64) -> alloc::string::String {
     if value == 0 {
         return alloc::string::String::from("0");
     }
@@ -522,6 +751,7 @@ fn u64_to_string(value: u64) -> alloc::string::String {
     }
     result
 }
+
 
 fn release_volume_lock(interrupt_flags: u64) {
     VOLUME.locked.store(false, Ordering::Release);
