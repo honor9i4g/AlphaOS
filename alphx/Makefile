@@ -1,22 +1,22 @@
 # AlphaOS .alphx system
-#   axb  = Alpha eXecutable Builder (build-time): C source -> .alphx app
-#   ars  = Alpha Runtime Service (run-time): loads/runs .alphx apps (like a DLL loader)
+#   axb  = Alpha eXecutable Builder (POSIX shell script, OS tool, uses gcc/objcopy)
+#   ars  = Alpha Runtime Service (native binary, runtime only — loads .alphx apps)
 CC ?= gcc
 APPS = acc aect sample
 
-all: axb ars $(APPS:%=%.alphx)
+all: ars $(APPS:%=%.alphx)
 
-# Build the runtime tool itself (host-side native binary, via gcc).
+# ars is the only native tool (runtime, built with gcc)
 ars: ars.c alphx.h
 	$(CC) -O2 -Wall -o $@ ars.c
 
-# Build the builder tool itself (host-side native binary, via gcc).
-axb: axb.c alphx.h
-	$(CC) -O2 -Wall -o $@ axb.c
+# axb is a shell script — just ensure it is executable
+axb:
+	chmod +x axb
 
-# Each .alphx app is built by axb from apps/<name>.c.
-%.alphx: apps/%.c axb alphx.h
-	./axb $< $@
+# each .alphx app is built by the axb shell script from apps/<name>.c
+%.alphx: apps/%.c alphx.h axb
+	sh ./axb $< $@
 
 run-acc: all
 	./ars acc.alphx
@@ -25,14 +25,13 @@ run-aect: all
 run-sample: all
 	./ars sample.alphx
 
-# Bootstrap from scratch: build just the two tools.
-tools: axb ars
-	@echo "built axb (builder) and ars (runtime)"
+tools: ars axb
+	@echo "ars (runtime) + axb (builder script) ready"
 
 new: axb
 	./newapp.sh $(name)
 
 clean:
-	rm -f axb ars *.alphx /tmp/axb_*.elf /tmp/axb_*.bin
+	rm -f ars *.alphx /tmp/axb_* 2>/dev/null || true
 
 .PHONY: all tools run-acc run-aect run-sample new clean

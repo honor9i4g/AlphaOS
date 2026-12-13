@@ -10,9 +10,7 @@ if [ -z "$1" ]; then
 fi
 NAME="$1"
 
-if [ ! -x ./axb ]; then
-    make axb
-fi
+chmod +x ./axb 2>/dev/null || true
 if [ -f "apps/$NAME.c" ]; then
     echo "app '$NAME' already exists"
     exit 1

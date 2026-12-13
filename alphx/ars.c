@@ -56,9 +56,13 @@ static int api_kcmd_send(int fd,const char *buf,unsigned long len){
 }
 static int api_kcmd_recv(int fd,char *buf,unsigned long cap){
 #ifndef _WIN32
-    if(cap==0) return 0; ssize_t n=recv(fd,buf,cap-1,MSG_DONTWAIT); if(n<=0) return 0; buf[n]='\0'; return (int)n;
+    if (cap == 0) return 0;
+    ssize_t n = recv(fd, buf, cap - 1, MSG_DONTWAIT);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    return (int)n;
 #else
-    (void)fd;(void)buf;(void)cap;return 0;
+    (void)fd; (void)buf; (void)cap; return 0;
 #endif
 }
 static void api_kcmd_close(int fd){ (void)fd; }
@@ -68,9 +72,16 @@ static void api_msleep(long ms){
 #endif
 }
 static int api_read_line(char *buf,unsigned long cap){
-    if(cap==0) return 0; unsigned long len=0; int c;
-    while((c=getchar())!=EOF){ if(c=='\n')break; if(c=='\r')continue; if(len+1<cap)buf[len++]=(char)c; }
-    buf[len]='\0'; return (c!=EOF||len>0)?1:0;
+    if (cap == 0) return 0;
+    unsigned long len = 0;
+    int c;
+    while ((c = getchar()) != EOF) {
+        if (c == '\n') break;
+        if (c == '\r') continue;
+        if (len + 1 < cap) buf[len++] = (char)c;
+    }
+    buf[len] = '\0';
+    return (c != EOF || len > 0) ? 1 : 0;
 }
 static const ars_api_t API = {
     ALPHX_VERSION, api_putc, api_puts, api_exit, api_ticks,
