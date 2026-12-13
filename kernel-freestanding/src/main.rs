@@ -1926,9 +1926,7 @@ extern "C" fn kmain() -> ! {
 
     // Alpha Command Center (ACC) terminal: text-only over serial.
     // No graphics, no in-kernel keyboard input — commands arrive on COM1.
-    debug_write("ACC: initializing serial\n");
     serial::init();
-    debug_write("ACC: serial ready\n");
     serial::write("\r\n=== AlphaOS ACC Terminal (text-only) ===\r\n");
     serial::write("Type 'help' for commands, 'q' to exit.\r\n");
     let mut line = alloc::string::String::new();
