@@ -1,6 +1,6 @@
 use core::arch::asm;
 use core::ptr;
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 const ATA_DATA: u16 = 0x1F0;
 const ATA_SECTOR_COUNT: u16 = 0x1F2;
@@ -166,6 +166,120 @@ static DMA_BUFFER_VIRT: AtomicU64 = AtomicU64::new(0);
 // Dedicated 4K page holding AHCI command lists (one per port) and FIS areas.
 static AHCI_STRUCT_PHYS: AtomicU64 = AtomicU64::new(0);
 static AHCI_STRUCT_VIRT: AtomicU64 = AtomicU64::new(0);
+
+// ---------------------------------------------------------------------------
+// NVMe (class 0x01, subclass 0x08, prog-if 0x02) support.
+//
+// A minimal polled driver: one admin queue pair and one I/O queue pair, each
+// with 32 entries. Admin SQEs are 64 bytes, CQEs are 16 bytes, exactly like
+// the AHCI code this mirrors: queue/data memory lives in dedicated DMA pages
+// whose physical addresses are handed to the controller while the CPU uses
+// the HHDM virtual addresses from crate::phys_to_virt().
+// ---------------------------------------------------------------------------
+const NVME_QUEUE_SIZE: usize = 32;
+const NVME_CMD_SIZE: usize = 64;
+const NVME_CQE_SIZE: usize = 16;
+
+const NVME_CAP: u64 = 0x00;
+const NVME_CC: u64 = 0x14;
+const NVME_CSTS: u64 = 0x1C;
+const NVME_AQA: u64 = 0x24;
+const NVME_ASQ: u64 = 0x28;
+const NVME_ACQ: u64 = 0x30;
+const NVME_DBELL_BASE: u64 = 0x1000;
+
+const NVME_ADMIN_QID: u32 = 0;
+const NVME_IO_QID: u32 = 1;
+
+// Opcodes (NVM command set for flush/write/read, admin for queue setup).
+const NVME_ADMIN_CREATE_SQ: u32 = 0x01;
+const NVME_ADMIN_CREATE_CQ: u32 = 0x05;
+const NVME_ADMIN_IDENTIFY: u32 = 0x06;
+const NVME_CMD_FLUSH: u32 = 0x00;
+const NVME_CMD_WRITE: u32 = 0x01;
+const NVME_CMD_READ: u32 = 0x02;
+
+// ACTIVE_DEVICE selects which already-detected controller read_sector() and
+// friends use. The default (DEV_IDE) preserves the legacy IDE/AHCI behavior.
+const DEV_IDE: u8 = 0;
+const DEV_AHCI: u8 = 1;
+const DEV_NVME: u8 = 2;
+
+static ACTIVE_DEVICE: AtomicU8 = AtomicU8::new(DEV_IDE);
+static NVME_STATE: AtomicU8 = AtomicU8::new(DEVICE_UNKNOWN);
+static NVME_SECTORS: AtomicU64 = AtomicU64::new(0);
+static NVME_NSID: AtomicU32 = AtomicU32::new(1);
+static NVME_HBA: AtomicU64 = AtomicU64::new(0); // BAR0 virtual base
+static NVME_DBELL_STRIDE: AtomicU64 = AtomicU64::new(4);
+
+static NVME_ADMIN_SQ_PHYS: AtomicU64 = AtomicU64::new(0);
+static NVME_ADMIN_SQ_VIRT: AtomicU64 = AtomicU64::new(0);
+static NVME_ADMIN_CQ_PHYS: AtomicU64 = AtomicU64::new(0);
+static NVME_ADMIN_CQ_VIRT: AtomicU64 = AtomicU64::new(0);
+static NVME_IO_SQ_PHYS: AtomicU64 = AtomicU64::new(0);
+static NVME_IO_SQ_VIRT: AtomicU64 = AtomicU64::new(0);
+static NVME_IO_CQ_PHYS: AtomicU64 = AtomicU64::new(0);
+static NVME_IO_CQ_VIRT: AtomicU64 = AtomicU64::new(0);
+static NVME_DATA_PHYS: AtomicU64 = AtomicU64::new(0);
+static NVME_DATA_VIRT: AtomicU64 = AtomicU64::new(0);
+
+static NVME_ADMIN_SQ_TAIL: AtomicU32 = AtomicU32::new(0);
+static NVME_ADMIN_CQ_HEAD: AtomicU32 = AtomicU32::new(0);
+static NVME_ADMIN_CQ_PHASE: AtomicU8 = AtomicU8::new(1);
+static NVME_IO_SQ_TAIL: AtomicU32 = AtomicU32::new(0);
+static NVME_IO_CQ_HEAD: AtomicU32 = AtomicU32::new(0);
+static NVME_IO_CQ_PHASE: AtomicU8 = AtomicU8::new(1);
+
+/// 64-byte NVMe submission queue entry (command).
+/// Layout: CDW0, NSID, CDW2, CDW3, MPTR, PRP1, PRP2, CDW10..CDW15.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NvmeCmd {
+    cdw0: u32,
+    nsid: u32,
+    cdw2: u32,
+    cdw3: u32,
+    mptr: u64,
+    prp1: u64,
+    prp2: u64,
+    cdw10: u32,
+    cdw11: u32,
+    cdw12: u32,
+    cdw13: u32,
+    cdw14: u32,
+    cdw15: u32,
+}
+
+impl NvmeCmd {
+    fn zero() -> Self {
+        Self {
+            cdw0: 0,
+            nsid: 0,
+            cdw2: 0,
+            cdw3: 0,
+            mptr: 0,
+            prp1: 0,
+            prp2: 0,
+            cdw10: 0,
+            cdw11: 0,
+            cdw12: 0,
+            cdw13: 0,
+            cdw14: 0,
+            cdw15: 0,
+        }
+    }
+}
+
+/// 16-byte NVMe completion queue entry. The phase bit is bit 16 of cdw3 and
+/// the status field occupies bits 17..=31 (zero means success).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NvmeCompletion {
+    cdw0: u32,
+    cdw1: u32,
+    cdw2: u32,
+    cdw3: u32,
+}
 
 fn init_dma() {
     if DMA_BUFFER_PHYS.load(Ordering::Acquire) != 0 {
@@ -618,6 +732,11 @@ fn ahci_identify_port() -> Option<u64> {
 }
 
 pub fn initialize() -> Option<u64> {
+    // An NVMe controller that was already brought up stays selected.
+    if NVME_STATE.load(Ordering::Acquire) == DEVICE_READY {
+        ACTIVE_DEVICE.store(DEV_NVME, Ordering::Release);
+        return Some(NVME_SECTORS.load(Ordering::Relaxed));
+    }
     match DEVICE_STATE.load(Ordering::Acquire) {
         DEVICE_READY => return Some(DEVICE_SECTORS.load(Ordering::Relaxed)),
         DEVICE_ABSENT => return None,
@@ -626,6 +745,7 @@ pub fn initialize() -> Option<u64> {
 
     // Try legacy IDE first
     let mut device = None;
+    let mut from_ahci = false;
     for drive in [ATA_PRIMARY_MASTER, ATA_PRIMARY_SLAVE] {
         if let Some(sectors) = unsafe { identify_drive(drive) }.filter(|&sectors| sectors != 0) {
             device = Some((drive, sectors));
@@ -639,6 +759,7 @@ pub fn initialize() -> Option<u64> {
             if let Some(_sectors) = pci_scan_bus(bus) {
                 if let Some(ahci_sectors) = ahci_identify_port() {
                     device = Some((0, ahci_sectors));
+                    from_ahci = true;
                     break;
                 }
             }
@@ -649,14 +770,39 @@ pub fn initialize() -> Option<u64> {
         DEVICE_DRIVE.store(drive, Ordering::Relaxed);
         DEVICE_SECTORS.store(sectors, Ordering::Relaxed);
         DEVICE_STATE.store(DEVICE_READY, Ordering::Release);
+        ACTIVE_DEVICE.store(if from_ahci { DEV_AHCI } else { DEV_IDE }, Ordering::Release);
         Some(sectors)
     } else {
+        // Last resort when neither IDE nor AHCI produced a disk: NVMe.
+        if let Some(sectors) = nvme_detect_and_init() {
+            ACTIVE_DEVICE.store(DEV_NVME, Ordering::Release);
+            DEVICE_STATE.store(DEVICE_ABSENT, Ordering::Release);
+            return Some(sectors);
+        }
         DEVICE_STATE.store(DEVICE_ABSENT, Ordering::Release);
         None
     }
 }
 
 pub fn read_sector(lba: u64, buffer: &mut [u8; 512]) -> bool {
+    // A retired sector is transparently served from its spare.
+    let lba = crate::bad_sectors::translate(lba);
+    // Route to the explicitly selected controller first. IDE/AHCI selection
+    // keeps the original behaviour below as a compatibility fallback.
+    match ACTIVE_DEVICE.load(Ordering::Acquire) {
+        DEV_NVME => {
+            if NVME_STATE.load(Ordering::Acquire) == DEVICE_READY {
+                return nvme_read_sector(lba, buffer);
+            }
+        }
+        DEV_AHCI => {
+            if AHCI_STATE.load(Ordering::Acquire) == DEVICE_READY {
+                return ahci_read_sector(lba, buffer);
+            }
+        }
+        _ => {}
+    }
+
     // Prefer legacy IDE when the current device was selected via the IDE
     // scan (DEVICE_STATE is set and AHCI_PORT_INDEX is not being used for
     // this transfer). Otherwise fall back to AHCI.
@@ -780,6 +926,35 @@ fn ahci_read_sector(lba: u64, buffer: &mut [u8; 512]) -> bool {
 }
 
 pub fn write_sector(lba: u64, buffer: &[u8; 512]) -> bool {
+    // If a sector write fails, retire that LBA and retry on a spare sector.
+    // The logical LBA stays the same for NTFS, so filesystem metadata remains
+    // consistent while the bad physical sector is no longer used.
+    let physical = crate::bad_sectors::translate(lba);
+    if write_sector_inner(physical, buffer) {
+        return true;
+    }
+    if let Some(spare) = crate::bad_sectors::retire(lba) {
+        return write_sector_inner(spare, buffer);
+    }
+    false
+}
+
+fn write_sector_inner(lba: u64, buffer: &[u8; 512]) -> bool {
+    // Route to the explicitly selected controller first (see read_sector).
+    match ACTIVE_DEVICE.load(Ordering::Acquire) {
+        DEV_NVME => {
+            if NVME_STATE.load(Ordering::Acquire) == DEVICE_READY {
+                return nvme_write_sector(lba, buffer);
+            }
+        }
+        DEV_AHCI => {
+            if AHCI_STATE.load(Ordering::Acquire) == DEVICE_READY {
+                return ahci_write_sector(lba, buffer);
+            }
+        }
+        _ => {}
+    }
+
     // Prefer legacy IDE when the current device was selected via the IDE scan.
     if DEVICE_STATE.load(Ordering::Acquire) == DEVICE_READY {
         let sectors = DEVICE_SECTORS.load(Ordering::Relaxed);
@@ -822,6 +997,15 @@ pub fn write_sector(lba: u64, buffer: &[u8; 512]) -> bool {
 /// Total addressable sectors of the selected disk (for placement of regions
 /// outside the NTFS volume, such as the WAL).
 pub fn total_disk_sectors() -> u64 {
+    match ACTIVE_DEVICE.load(Ordering::Acquire) {
+        DEV_NVME if NVME_STATE.load(Ordering::Acquire) == DEVICE_READY => {
+            return NVME_SECTORS.load(Ordering::Relaxed);
+        }
+        DEV_AHCI if AHCI_STATE.load(Ordering::Acquire) == DEVICE_READY => {
+            return 200_000_000;
+        }
+        _ => {}
+    }
     if DEVICE_STATE.load(Ordering::Acquire) == DEVICE_READY {
         return DEVICE_SECTORS.load(Ordering::Relaxed);
     }
@@ -834,6 +1018,20 @@ pub fn total_disk_sectors() -> u64 {
 /// Durability barrier: flush the device write cache. WAL record ordering
 /// depends on this completing before a home-volume write is reported durable.
 pub fn flush_cache() -> bool {
+    // Durability barrier for the explicitly selected controller.
+    match ACTIVE_DEVICE.load(Ordering::Acquire) {
+        DEV_NVME => {
+            if NVME_STATE.load(Ordering::Acquire) == DEVICE_READY {
+                return nvme_flush_cache();
+            }
+        }
+        DEV_AHCI => {
+            if AHCI_STATE.load(Ordering::Acquire) == DEVICE_READY {
+                return ahci_flush_cache();
+            }
+        }
+        _ => {}
+    }
     if DEVICE_STATE.load(Ordering::Acquire) == DEVICE_READY {
         unsafe {
             select_lba(0, DEVICE_DRIVE.load(Ordering::Relaxed));
@@ -966,6 +1164,457 @@ fn ahci_write_sector(lba: u64, buffer: &[u8; 512]) -> bool {
     ahci_read_reg(AHCI_PORT_TFD) & 1 == 0
 }
 
+// ---------------------------------------------------------------------------
+// NVMe implementation
+// ---------------------------------------------------------------------------
+
+fn nvme_mmio_read32(offset: u64) -> u32 {
+    let base = NVME_HBA.load(Ordering::Relaxed);
+    unsafe { ptr::read_volatile((base + offset) as *const u32) }
+}
+
+fn nvme_mmio_write32(offset: u64, value: u32) {
+    let base = NVME_HBA.load(Ordering::Relaxed);
+    unsafe { ptr::write_volatile((base + offset) as *mut u32, value); }
+}
+
+fn nvme_mmio_read64(offset: u64) -> u64 {
+    let base = NVME_HBA.load(Ordering::Relaxed);
+    unsafe { ptr::read_volatile((base + offset) as *const u64) }
+}
+
+/// Allocate the dedicated DMA pages for both queue pairs and the data buffer.
+/// Each page is 4K aligned, so a 512-byte transfer never crosses a page and a
+/// single PRP entry is sufficient.
+fn init_nvme_dma() -> bool {
+    if NVME_ADMIN_SQ_PHYS.load(Ordering::Acquire) != 0 {
+        return true;
+    }
+
+    let targets: [(&AtomicU64, &AtomicU64); 5] = [
+        (&NVME_ADMIN_SQ_PHYS, &NVME_ADMIN_SQ_VIRT),
+        (&NVME_ADMIN_CQ_PHYS, &NVME_ADMIN_CQ_VIRT),
+        (&NVME_IO_SQ_PHYS, &NVME_IO_SQ_VIRT),
+        (&NVME_IO_CQ_PHYS, &NVME_IO_CQ_VIRT),
+        (&NVME_DATA_PHYS, &NVME_DATA_VIRT),
+    ];
+
+    // Allocate first, publish afterwards, so a failure never leaves a
+    // partially initialized set of buffers that a retry would skip.
+    let mut pages = [(0u64, 0u64); 5];
+    for page in pages.iter_mut() {
+        let Some((phys, virt)) = (unsafe { crate::allocate_page() }) else {
+            crate::debug_write("M10 NVMe: DMA page allocation failed\n");
+            return false;
+        };
+        *page = (phys, virt as u64);
+    }
+    for (slot, (phys, virt)) in targets.iter().zip(pages.iter()) {
+        slot.0.store(*phys, Ordering::Release);
+        slot.1.store(*virt, Ordering::Release);
+    }
+    true
+}
+
+/// Submit one command to a queue and wait for its completion entry.
+/// qid 0 is the admin queue pair, qid 1 the I/O queue pair.
+fn nvme_submit(cmd: &NvmeCmd, qid: u32) -> Option<NvmeCompletion> {
+    if NVME_HBA.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+
+    let (sq_virt, cq_virt, tail, head, phase) = if qid == NVME_ADMIN_QID {
+        (
+            NVME_ADMIN_SQ_VIRT.load(Ordering::Relaxed),
+            NVME_ADMIN_CQ_VIRT.load(Ordering::Relaxed),
+            &NVME_ADMIN_SQ_TAIL,
+            &NVME_ADMIN_CQ_HEAD,
+            &NVME_ADMIN_CQ_PHASE,
+        )
+    } else {
+        (
+            NVME_IO_SQ_VIRT.load(Ordering::Relaxed),
+            NVME_IO_CQ_VIRT.load(Ordering::Relaxed),
+            &NVME_IO_SQ_TAIL,
+            &NVME_IO_CQ_HEAD,
+            &NVME_IO_CQ_PHASE,
+        )
+    };
+    if sq_virt == 0 || cq_virt == 0 {
+        return None;
+    }
+
+    let stride = NVME_DBELL_STRIDE.load(Ordering::Relaxed);
+    let sq_db = NVME_DBELL_BASE + (qid as u64) * 2 * stride;
+    let cq_db = sq_db + stride;
+
+    // Write the command into the next SQ slot. We always wait for completion
+    // before returning, so the slot is guaranteed to be free.
+    let sq_tail = tail.load(Ordering::Relaxed) as usize;
+    unsafe {
+        let dst = (sq_virt as *mut NvmeCmd).add(sq_tail % NVME_QUEUE_SIZE);
+        ptr::write_bytes(dst as *mut u8, 0, NVME_CMD_SIZE);
+        ptr::write_volatile(dst, *cmd);
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+
+    let new_tail = (sq_tail + 1) & 0xFFFF;
+    tail.store(new_tail as u32, Ordering::Relaxed);
+    nvme_mmio_write32(sq_db, (new_tail % NVME_QUEUE_SIZE) as u32);
+
+    // Poll the completion queue for the entry with the expected phase bit.
+    let expected_phase = phase.load(Ordering::Relaxed);
+    for _ in 0..100_000_000u64 {
+        let cq_head = head.load(Ordering::Relaxed) as usize;
+        let cqe = unsafe {
+            ptr::read_volatile(
+                (cq_virt as *const NvmeCompletion).add(cq_head % NVME_QUEUE_SIZE),
+            )
+        };
+        if ((cqe.cdw3 >> 16) & 1) as u8 == expected_phase {
+            let new_head = (cq_head + 1) & 0xFFFF;
+            head.store(new_head as u32, Ordering::Relaxed);
+            if new_head % NVME_QUEUE_SIZE == 0 {
+                phase.store(expected_phase ^ 1, Ordering::Relaxed);
+            }
+            core::sync::atomic::fence(Ordering::SeqCst);
+            nvme_mmio_write32(cq_db, (new_head % NVME_QUEUE_SIZE) as u32);
+            return Some(cqe);
+        }
+        core::hint::spin_loop();
+    }
+    crate::debug_write("M10 NVMe: completion timeout\n");
+    None
+}
+
+/// A zero status field means the command succeeded.
+fn nvme_status_ok(cqe: &NvmeCompletion) -> bool {
+    ((cqe.cdw3 >> 17) & 0x7FFF) == 0
+}
+
+fn nvme_admin_ok(cmd: &NvmeCmd, what: &str) -> bool {
+    match nvme_submit(cmd, NVME_ADMIN_QID) {
+        Some(cqe) if nvme_status_ok(&cqe) => true,
+        Some(cqe) => {
+            crate::debug_write("M10 NVMe: ");
+            crate::debug_write(what);
+            crate::debug_write(" failed status=");
+            crate::debug_write_hex(((cqe.cdw3 >> 17) & 0x7FFF) as u64);
+            crate::debug_write(" cdw0=");
+            crate::debug_write_hex(cqe.cdw0 as u64);
+            crate::debug_write(" prp1=");
+            crate::debug_write_hex(cmd.prp1);
+            crate::debug_write("\n");
+            false
+        }
+        None => {
+            crate::debug_write("M10 NVMe: ");
+            crate::debug_write(what);
+            crate::debug_write(" no completion\n");
+            false
+        }
+    }
+}
+
+/// Read a byte out of the identify buffer with a volatile load.
+unsafe fn nvme_data_read_u8(offset: usize) -> u8 {
+    let base = NVME_DATA_VIRT.load(Ordering::Relaxed) as *const u8;
+    unsafe { ptr::read_volatile(base.add(offset)) }
+}
+
+/// Identify a namespace: record its size (NSZE) and verify the active LBA
+/// format is 512 bytes. The formatted LBA size index (FLBA) selects one of the
+/// LBA format entries starting at byte 128.
+fn nvme_identify_namespace(nsid: u32) -> Option<u64> {
+    let mut cmd = NvmeCmd::zero();
+    cmd.cdw0 = NVME_ADMIN_IDENTIFY | (3u32 << 16);
+    cmd.nsid = nsid;
+    cmd.prp1 = NVME_DATA_PHYS.load(Ordering::Relaxed);
+    cmd.cdw10 = 1; // CNS = 1: Identify Namespace
+    if !nvme_admin_ok(&cmd, "identify namespace") {
+        return None;
+    }
+
+    let mut nsze_bytes = [0u8; 8];
+    for (i, byte) in nsze_bytes.iter_mut().enumerate() {
+        *byte = unsafe { nvme_data_read_u8(i) };
+    }
+    let nsze = u64::from_le_bytes(nsze_bytes);
+
+    let flba = unsafe { nvme_data_read_u8(24) } & 0x0F;
+    let lbaf_offset = 128 + (flba as usize) * 4;
+    let mut lbaf_bytes = [0u8; 4];
+    for (i, byte) in lbaf_bytes.iter_mut().enumerate() {
+        *byte = unsafe { nvme_data_read_u8(lbaf_offset + i) };
+    }
+    let lbaf = u32::from_le_bytes(lbaf_bytes);
+    let lbads = (lbaf >> 16) & 0xFF;
+    // LBADS is a power-of-two exponent (9 means 512 bytes). Some controllers
+    // report the byte count directly; accept both forms.
+    let lba_size = if lbads <= 16 { 1u64 << lbads } else { lbads as u64 };
+
+    crate::debug_write("M10 NVMe: namespace ");
+    crate::debug_write_hex(nsid as u64);
+    crate::debug_write(" sectors=");
+    crate::debug_write_hex(nsze);
+    crate::debug_write(" lba_size=");
+    crate::debug_write_hex(lba_size);
+    crate::debug_write("\n");
+
+    if lba_size != 512 {
+        crate::debug_write("M10 NVMe: unexpected LBA size (expected 512)\n");
+        return None;
+    }
+
+    NVME_NSID.store(nsid, Ordering::Relaxed);
+    NVME_SECTORS.store(nsze, Ordering::Relaxed);
+    Some(nsze)
+}
+
+/// Bring the controller up and create one I/O queue pair.
+fn nvme_init_controller() -> Option<u64> {
+    if !init_nvme_dma() {
+        return None;
+    }
+
+    let cap = nvme_mmio_read64(NVME_CAP);
+    let dstrd = ((cap >> 32) & 0xF) as u32;
+    NVME_DBELL_STRIDE.store(4u64 << dstrd, Ordering::Relaxed);
+    let mqes = (cap & 0xFFFF) as u32 + 1;
+    crate::debug_write("M10 NVMe: CAP MQES=");
+    crate::debug_write_hex(mqes as u64);
+    crate::debug_write(" DSTRD=");
+    crate::debug_write_hex(dstrd as u64);
+    crate::debug_write("\n");
+    if mqes < NVME_QUEUE_SIZE as u32 {
+        crate::debug_write("M10 NVMe: MQES too small\n");
+        return None;
+    }
+
+    // Turn the controller off first if firmware left it enabled.
+    if nvme_mmio_read32(NVME_CSTS) & 1 != 0 {
+        nvme_mmio_write32(NVME_CC, 0);
+        for _ in 0..1_000_000 {
+            if nvme_mmio_read32(NVME_CSTS) & 1 == 0 {
+                break;
+            }
+        }
+    }
+
+    NVME_ADMIN_SQ_TAIL.store(0, Ordering::Relaxed);
+    NVME_ADMIN_CQ_HEAD.store(0, Ordering::Relaxed);
+    NVME_ADMIN_CQ_PHASE.store(1, Ordering::Relaxed);
+    NVME_IO_SQ_TAIL.store(0, Ordering::Relaxed);
+    NVME_IO_CQ_HEAD.store(0, Ordering::Relaxed);
+    NVME_IO_CQ_PHASE.store(1, Ordering::Relaxed);
+
+    // Clear queue memory so the expected initial completion phase is 1.
+    unsafe {
+        for (virt, bytes) in [
+            (NVME_ADMIN_SQ_VIRT.load(Ordering::Relaxed), NVME_CMD_SIZE),
+            (NVME_ADMIN_CQ_VIRT.load(Ordering::Relaxed), NVME_CQE_SIZE),
+            (NVME_IO_SQ_VIRT.load(Ordering::Relaxed), NVME_CMD_SIZE),
+            (NVME_IO_CQ_VIRT.load(Ordering::Relaxed), NVME_CQE_SIZE),
+        ] {
+            if virt != 0 {
+                ptr::write_bytes(virt as *mut u8, 0, NVME_QUEUE_SIZE * bytes);
+            }
+        }
+    }
+
+    // AQA: ASQS and ACQS are 0-based; 31 means 32 entries.
+    let qsize = (NVME_QUEUE_SIZE - 1) as u32;
+    nvme_mmio_write32(NVME_AQA, (qsize << 16) | qsize);
+    let asq = NVME_ADMIN_SQ_PHYS.load(Ordering::Relaxed);
+    nvme_mmio_write32(NVME_ASQ, asq as u32);
+    nvme_mmio_write32(NVME_ASQ + 4, (asq >> 32) as u32);
+    let acq = NVME_ADMIN_CQ_PHYS.load(Ordering::Relaxed);
+    nvme_mmio_write32(NVME_ACQ, acq as u32);
+    nvme_mmio_write32(NVME_ACQ + 4, (acq >> 32) as u32);
+
+    // CC: IOSQES = 6 (64 bytes), IOCQES = 4 (16 bytes), EN = 1. EN is written
+    // last; the queue registers above must be set while the controller is off.
+    nvme_mmio_write32(NVME_CC, 1 | (6u32 << 16) | (4u32 << 24));
+    let mut ready = false;
+    for _ in 0..100_000_000u64 {
+        if nvme_mmio_read32(NVME_CSTS) & 1 != 0 {
+            ready = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !ready {
+        crate::debug_write("M10 NVMe: controller ready timeout\n");
+        return None;
+    }
+    crate::debug_write("M10 NVMe: controller ready\n");
+
+    // Create I/O completion queue 1 (physically contiguous, no interrupts).
+    let mut cmd = NvmeCmd::zero();
+    cmd.cdw0 = NVME_ADMIN_CREATE_CQ | (1u32 << 16);
+    cmd.prp1 = NVME_IO_CQ_PHYS.load(Ordering::Relaxed);
+    cmd.cdw10 = (qsize << 16) | NVME_IO_QID;
+    cmd.cdw11 = 1; // PC = 1
+    if !nvme_admin_ok(&cmd, "create I/O CQ") {
+        return None;
+    }
+
+    // Create I/O submission queue 1, attached to completion queue 1.
+    let mut cmd = NvmeCmd::zero();
+    cmd.cdw0 = NVME_ADMIN_CREATE_SQ | (2u32 << 16);
+    cmd.prp1 = NVME_IO_SQ_PHYS.load(Ordering::Relaxed);
+    cmd.cdw10 = (qsize << 16) | NVME_IO_QID;
+    cmd.cdw11 = (NVME_IO_QID << 16) | 1; // CQID = 1, PC = 1
+    if !nvme_admin_ok(&cmd, "create I/O SQ") {
+        return None;
+    }
+    crate::debug_write("M10 NVMe: I/O queues created\n");
+
+    nvme_identify_namespace(1)
+}
+
+/// Scan the PCI bus for an NVMe controller and initialize it.
+fn nvme_detect_and_init() -> Option<u64> {
+    crate::debug_write("M10 NVMe: detect start\n");
+    if NVME_STATE.load(Ordering::Acquire) == DEVICE_READY {
+        return Some(NVME_SECTORS.load(Ordering::Relaxed));
+    }
+    if NVME_STATE.load(Ordering::Acquire) == DEVICE_ABSENT {
+        return None;
+    }
+
+    for bus in 0..=255u8 {
+        for slot in 0..32u8 {
+            for func in 0..8u8 {
+                let (vendor, _device) = pci_read_vendor_device(bus, slot, func);
+                if vendor == 0xFFFF || vendor == 0 {
+                    continue;
+                }
+                if pci_read_class_code(bus, slot, func) >> 24 != 0x01
+                    || pci_read_subclass(bus, slot, func) != 0x08
+                    || pci_read_prog_if(bus, slot, func) != 0x02
+                {
+                    continue;
+                }
+
+                crate::debug_write("M10 NVMe: controller found at ");
+                crate::debug_write_hex(bus as u64);
+                crate::debug_write(":");
+                crate::debug_write_hex(slot as u64);
+                crate::debug_write("\n");
+
+                pci_enable_bus_master(bus, slot, func);
+                pci_enable_memory_space(bus, slot, func);
+
+                let bar0 = pci_read_bar(bus, slot, func, 0);
+                if bar0 & 1 != 0 {
+                    crate::debug_write("M10 NVMe: BAR0 is I/O mapped\n");
+                    continue;
+                }
+                let mut bar_phys = (bar0 & !0xF) as u64;
+                if bar0 & 0x6 == 0x4 {
+                    // 64-bit BAR: the upper address lives in BAR1.
+                    let bar1 = pci_read_bar(bus, slot, func, 1);
+                    bar_phys |= (bar1 as u64) << 32;
+                }
+                if bar_phys == 0 {
+                    crate::debug_write("M10 NVMe: BAR0 is unassigned\n");
+                    continue;
+                }
+
+                // Map the MMIO registers; Limine's HHDM only covers RAM.
+                for page in 0..4u64 {
+                    if !crate::map_mmio_page(bar_phys + page * 0x1000) {
+                        crate::debug_write("M10 NVMe: MMIO page map failed\n");
+                    }
+                }
+                let Some(mmio) = crate::phys_to_virt(bar_phys) else {
+                    continue;
+                };
+                NVME_HBA.store(mmio, Ordering::Relaxed);
+
+                if let Some(sectors) = nvme_init_controller() {
+                    NVME_STATE.store(DEVICE_READY, Ordering::Release);
+                    crate::debug_write("M10 NVMe: ready, sectors=");
+                    crate::debug_write_hex(sectors);
+                    crate::debug_write("\n");
+                    return Some(sectors);
+                }
+                NVME_HBA.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    NVME_STATE.store(DEVICE_ABSENT, Ordering::Release);
+    None
+}
+
+fn nvme_io_rw(opcode: u32, lba: u64) -> bool {
+    let phys = NVME_DATA_PHYS.load(Ordering::Acquire);
+    if phys == 0 {
+        return false;
+    }
+    let mut cmd = NvmeCmd::zero();
+    cmd.cdw0 = opcode | (5u32 << 16); // CID = 5
+    cmd.nsid = NVME_NSID.load(Ordering::Relaxed);
+    cmd.prp1 = phys;
+    cmd.prp2 = 0; // single PRP: the 512-byte buffer never crosses a page
+    cmd.cdw10 = lba as u32; // SLBA low
+    cmd.cdw11 = (lba >> 32) as u32; // SLBA high
+    cmd.cdw12 = 0; // NLB = 0 => one logical block
+    match nvme_submit(&cmd, NVME_IO_QID) {
+        Some(cqe) => nvme_status_ok(&cqe),
+        None => false,
+    }
+}
+
+fn nvme_read_sector(lba: u64, buffer: &mut [u8; 512]) -> bool {
+    if NVME_STATE.load(Ordering::Acquire) != DEVICE_READY {
+        return false;
+    }
+    if !nvme_io_rw(NVME_CMD_READ, lba) {
+        crate::debug_write("M10 NVMe: read failed at LBA ");
+        crate::debug_write_hex(lba);
+        crate::debug_write("\n");
+        return false;
+    }
+    let virt = NVME_DATA_VIRT.load(Ordering::Acquire) as *const u8;
+    unsafe {
+        ptr::copy_nonoverlapping(virt, buffer.as_mut_ptr(), 512);
+    }
+    true
+}
+
+fn nvme_write_sector(lba: u64, buffer: &[u8; 512]) -> bool {
+    if NVME_STATE.load(Ordering::Acquire) != DEVICE_READY {
+        return false;
+    }
+    let virt = NVME_DATA_VIRT.load(Ordering::Acquire) as *mut u8;
+    unsafe {
+        ptr::copy_nonoverlapping(buffer.as_ptr(), virt, 512);
+    }
+    if !nvme_io_rw(NVME_CMD_WRITE, lba) {
+        crate::debug_write("M10 NVMe: write failed at LBA ");
+        crate::debug_write_hex(lba);
+        crate::debug_write("\n");
+        return false;
+    }
+    true
+}
+
+fn nvme_flush_cache() -> bool {
+    if NVME_STATE.load(Ordering::Acquire) != DEVICE_READY {
+        return true; // no NVMe device: nothing to flush
+    }
+    let mut cmd = NvmeCmd::zero();
+    cmd.cdw0 = NVME_CMD_FLUSH | (6u32 << 16); // CID = 6
+    cmd.nsid = NVME_NSID.load(Ordering::Relaxed);
+    match nvme_submit(&cmd, NVME_IO_QID) {
+        Some(cqe) => nvme_status_ok(&cqe),
+        None => false,
+    }
+}
+
 pub fn find_ntfs_partition() -> Result<Option<crate::partition::Partition>, crate::partition::Error>
 {
     // Allocate DMA buffer before any AHCI reads (virtual != physical after paging)
@@ -995,6 +1644,7 @@ pub fn find_ntfs_partition() -> Result<Option<crate::partition::Partition>, crat
         DEVICE_DRIVE.store(drive, Ordering::Relaxed);
         DEVICE_SECTORS.store(sectors, Ordering::Relaxed);
         DEVICE_STATE.store(DEVICE_READY, Ordering::Release);
+        ACTIVE_DEVICE.store(DEV_IDE, Ordering::Release);
 
         if let Ok(Some(part)) = crate::partition::find_ntfs_partition(sectors, read_sector) {
             return Ok(Some(part));
@@ -1009,6 +1659,7 @@ pub fn find_ntfs_partition() -> Result<Option<crate::partition::Partition>, crat
         // Ensure read_sector() routes through AHCI, not the (unavailable) IDE
         // path that the loop above may have left marked READY.
         DEVICE_STATE.store(DEVICE_ABSENT, Ordering::Release);
+        ACTIVE_DEVICE.store(DEV_AHCI, Ordering::Release);
 
         let hba = AHCI_HBA.load(Ordering::Relaxed);
         // PI (Ports Implemented) register tells which ports actually exist.
@@ -1057,6 +1708,40 @@ pub fn find_ntfs_partition() -> Result<Option<crate::partition::Partition>, crat
             }
         }
         AHCI_PORT_INDEX.store(original_port, Ordering::Relaxed);
+    }
+
+    // Last resort: scan NVMe namespaces for an NTFS volume. initialize() may
+    // already have brought the controller up; otherwise detect it here (the
+    // automatic NTFS test path calls this function directly).
+    if nvme_detect_and_init().is_some() && NVME_STATE.load(Ordering::Acquire) == DEVICE_READY {
+        ACTIVE_DEVICE.store(DEV_NVME, Ordering::Release);
+        DEVICE_STATE.store(DEVICE_ABSENT, Ordering::Release);
+        crate::debug_write("M10 NVMe: scanning namespaces for NTFS\n");
+
+        for nsid in 1..=8u32 {
+            // Re-identify each namespace so NVME_NSID points at the one whose
+            // sector count is used by the partition scan below.
+            let Some(sectors) = nvme_identify_namespace(nsid).filter(|&s| s != 0) else {
+                continue;
+            };
+            let mut boot_sector = [0u8; 512];
+            if !read_sector(0, &mut boot_sector) {
+                continue;
+            }
+            let is_ntfs = &boot_sector[3..11] == b"NTFS    "
+                && boot_sector[510..512] == [0x55, 0xAA];
+            if !is_ntfs {
+                continue;
+            }
+            crate::debug_write("M10 NVMe: NTFS signature on namespace ");
+            crate::debug_write_hex(nsid as u64);
+            crate::debug_write("\n");
+            if let Ok(Some(part)) = crate::partition::find_ntfs_partition(sectors, read_sector) {
+                return Ok(Some(part));
+            }
+        }
+        // Nothing found: leave namespace 1 selected as the default.
+        let _ = nvme_identify_namespace(1);
     }
 
     Ok(None)

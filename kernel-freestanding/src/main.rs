@@ -17,6 +17,7 @@ mod ntfs_journal_writer;
 mod ntfs_wal;
 mod ntfs_safety;
 mod serial;
+mod bad_sectors;
 
 mod alpha_cmd;
 

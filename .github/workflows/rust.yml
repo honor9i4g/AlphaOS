@@ -49,7 +49,7 @@ jobs:
 
       - name: Test NTFS host validation
         run: |
-          for t in partition_validation ntfs_safety ntfs_wal_validation ntfs_journal ntfs_image_validation; do
+          for t in partition_validation ntfs_safety ntfs_wal_validation ntfs_journal ntfs_image_validation bad_sectors_validation; do
             rustc --edition=2024 --test kernel-freestanding/tests/$t.rs -o target/$t
             ./target/$t
           done

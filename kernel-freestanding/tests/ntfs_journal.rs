@@ -1,7 +1,85 @@
 extern crate alloc;
+// The kernel module imports `viva_uefi_ntfs::block::BlockDevice`. Alias this
+// test crate so the same source can be exercised on the host without linking
+// the freestanding dependency.
+extern crate self as viva_uefi_ntfs;
 
 #[path = "../src/ntfs_journal.rs"]
 mod ntfs_journal;
+
+pub mod block {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    pub trait BlockDevice {
+        fn sector_size(&self) -> usize;
+        fn total_sectors(&self) -> u64;
+        fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), ()>;
+        fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), ()>;
+        fn flush(&mut self) -> Result<(), ()>;
+    }
+
+    #[derive(Clone)]
+    pub struct MemBlockDevice {
+        data: Vec<u8>,
+        sector_size: usize,
+    }
+
+    impl MemBlockDevice {
+        pub fn new(total_bytes: usize, sector_size: usize) -> Self {
+            let aligned = (total_bytes + sector_size - 1) / sector_size * sector_size;
+            Self {
+                data: vec![0u8; aligned],
+                sector_size,
+            }
+        }
+
+        pub fn as_slice(&self) -> &[u8] {
+            &self.data
+        }
+    }
+
+    impl BlockDevice for MemBlockDevice {
+        fn sector_size(&self) -> usize {
+            self.sector_size
+        }
+
+        fn total_sectors(&self) -> u64 {
+            (self.data.len() / self.sector_size) as u64
+        }
+
+        fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), ()> {
+            let start = (lba as usize)
+                .checked_mul(self.sector_size)
+                .ok_or(())?;
+            let end = start.checked_add(buf.len()).ok_or(())?;
+            if buf.len() % self.sector_size != 0 || end > self.data.len() {
+                return Err(());
+            }
+            buf.copy_from_slice(&self.data[start..end]);
+            Ok(())
+        }
+
+        fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), ()> {
+            let start = (lba as usize)
+                .checked_mul(self.sector_size)
+                .ok_or(())?;
+            let end = start.checked_add(buf.len()).ok_or(())?;
+            if buf.len() % self.sector_size != 0 || end > self.data.len() {
+                return Err(());
+            }
+            self.data[start..end].copy_from_slice(buf);
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), ()> {
+            Ok(())
+        }
+    }
+}
+
+#[path = "../src/ntfs_journal_writer.rs"]
+mod ntfs_journal_writer;
 
 const PAGE: usize = 4096;
 

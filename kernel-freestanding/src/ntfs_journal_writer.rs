@@ -11,7 +11,11 @@ use alloc::string::String;
 use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::ntfs_journal::{LogRecordFields, LogRecord, encode_log_record_page, parse_log_record, LOG_PAGE_SIZE, LOG_RECORD_HEADER_SIZE, SECTOR_SIZE, Error};
+use crate::ntfs_journal::{
+    LogRecordFields, LogRecord, encode_log_record_page, parse_log_record, parse_log_record_page,
+    RESTART_AREA_SIZE, RESTART_HEADER_SIZE, LOG_CLIENT_RECORD_SIZE, LOG_PAGE_SIZE,
+    LOG_RECORD_HEADER_SIZE, LOG_RECORD_PAGE_HEADER_SIZE, SECTOR_SIZE, VOLUME_IS_CLEAN, Error,
+};
 use viva_uefi_ntfs::block::BlockDevice;
 
 /// NTFS log operation codes (from Linux ntfs3)
@@ -241,6 +245,34 @@ pub struct NtfsJournalWriter {
     update_sequence: u16,
 }
 
+/// A log record with owned client data, used by recovery so no scanned data
+/// has to be leaked to obtain a `'static` borrow.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OwnedLogRecord {
+    pub lsn: u64,
+    pub previous_lsn: u64,
+    pub undo_next_lsn: u64,
+    pub client_id: [u8; 4],
+    pub transaction_id: u32,
+    pub flags: u16,
+    pub client_data: Vec<u8>,
+}
+
+impl OwnedLogRecord {
+    /// Borrow this record in the parser's standard representation.
+    pub fn as_borrowed(&self) -> LogRecord<'_> {
+        LogRecord {
+            lsn: self.lsn,
+            previous_lsn: self.previous_lsn,
+            undo_next_lsn: self.undo_next_lsn,
+            client_id: self.client_id,
+            transaction_id: self.transaction_id,
+            flags: self.flags,
+            client_data: &self.client_data,
+        }
+    }
+}
+
 /// Transaction state
 #[derive(Clone, Debug)]
 pub struct TransactionState {
@@ -281,6 +313,46 @@ pub struct OpenAttributeState {
     pub name: String,
 }
 
+/// Bounds-checked little-endian readers used when decoding on-disk client data.
+fn le16(bytes: &[u8], offset: usize) -> Result<u16, Error> {
+    let end = offset.checked_add(2).ok_or(Error::TruncatedRecord)?;
+    let pair: [u8; 2] = bytes
+        .get(offset..end)
+        .ok_or(Error::TruncatedRecord)?
+        .try_into()
+        .map_err(|_| Error::TruncatedRecord)?;
+    Ok(u16::from_le_bytes(pair))
+}
+
+fn le64(bytes: &[u8], offset: usize) -> Result<u64, Error> {
+    let end = offset.checked_add(8).ok_or(Error::TruncatedRecord)?;
+    let word: [u8; 8] = bytes
+        .get(offset..end)
+        .ok_or(Error::TruncatedRecord)?
+        .try_into()
+        .map_err(|_| Error::TruncatedRecord)?;
+    Ok(u64::from_le_bytes(word))
+}
+
+/// Operations this kernel knows how to replay. Unknown codes are refused
+/// instead of being silently skipped.
+fn is_supported_op(op: u16) -> bool {
+    matches!(op, 0x00 | 0x01 | 0x05 | 0x06 | 0x07 | 0x08 | 0x0C | 0x0D | 0x0E | 0x0F | 0x15 | 0x16 | 0x1A)
+}
+
+fn bounded_slice(bytes: &[u8], offset: usize, len: usize) -> Result<&[u8], Error> {
+    let end = offset.checked_add(len).ok_or(Error::TruncatedRecord)?;
+    bytes.get(offset..end).ok_or(Error::TruncatedRecord)
+}
+
+/// A validated redo/after-image or undo/before-image and its physical target.
+struct TargetImage<'a> {
+    lba: u64,
+    offset: usize,
+    redo: &'a [u8],
+    undo: &'a [u8],
+}
+
 impl NtfsJournalWriter {
     /// Create a new journal writer
     pub fn new(
@@ -301,7 +373,21 @@ impl NtfsJournalWriter {
         let seq_num_mask = (1u64 << file_data_bits) - 1;
 
         let _clst_per_page = log_page_size >> (sys_page_size.trailing_zeros());
-        let first_page = if sys_page_size >= 2 { 0x22 * log_page_size } else { 4 * log_page_size };
+        // NTFS reserves 0x22 pages before the circular log record area. Clamp
+        // that reservation for small images so the record area always exists
+        // (and the arithmetic below can never underflow).
+        let desired_first_page = if sys_page_size >= 2 {
+            0x22u32.saturating_mul(log_page_size)
+        } else {
+            4u32.saturating_mul(log_page_size)
+        };
+        let first_page = desired_first_page
+            .min((log_file_size / 2) as u32)
+            .min(u32::MAX - log_page_size);
+        let first_page = (first_page / log_page_size) * log_page_size;
+        if first_page < log_page_size || log_file_size <= first_page as u64 {
+            return Err(Error::InvalidPageSize);
+        }
 
         let data_off = (0x28 + ((log_page_size / SECTOR_SIZE as u32 + 1) * 2) as u32 + 7) & !7;
         let data_size = log_page_size - data_off;
@@ -558,6 +644,24 @@ impl NtfsJournalWriter {
         Ok(())
     }
 
+    /// Write a fully formed page at an explicit VBO (used for the two RSTR pages).
+    fn write_page_at_vbo(&mut self, vbo: u32, page: &[u8]) -> Result<(), Error> {
+        let sector_size = self.device.sector_size();
+        if sector_size == 0 || page.len() % sector_size != 0 {
+            return Err(Error::InvalidPageSize);
+        }
+        for (sector_index, chunk) in page.chunks(sector_size).enumerate() {
+            let sector_offset = (vbo as u64)
+                .checked_add((sector_index * sector_size) as u64)
+                .ok_or(Error::IoError)?;
+            let lba = sector_offset / sector_size as u64;
+            self.device
+                .write_sectors(lba, chunk)
+                .map_err(|_| Error::IoError)?;
+        }
+        Ok(())
+    }
+
     /// Begin a new transaction
     pub fn begin_transaction(&mut self) -> u32 {
         let txn_id = self.transaction_id;
@@ -597,10 +701,28 @@ impl NtfsJournalWriter {
         Ok(lsn)
     }
 
-    /// Abort a transaction (write compensation log records)
+    /// Abort a transaction: replay its before-images in reverse LSN order,
+    /// then log a compensation record so the undo is itself restart-safe.
     pub fn abort_transaction(&mut self, transaction_id: u32) -> Result<(), Error> {
-        // Write compensation log records for each undo record
-        // This is a simplified version - real implementation would replay undo records
+        if matches!(
+            self.transactions.get(&transaction_id).map(|txn| txn.state),
+            Some(TransactionStateEnum::Committed)
+        ) {
+            return Ok(());
+        }
+
+        // Collect first so the log scan's mutable borrow of `self` is released
+        // before we start writing to the volume.
+        let mut undo_records: Vec<(u64, OwnedLogRecord)> = self
+            .read_all_log_records()?
+            .into_iter()
+            .filter(|(_, record)| record.transaction_id == transaction_id)
+            .collect();
+        undo_records.sort_by_key(|(lsn, _)| *lsn);
+        for (_, record) in undo_records.iter().rev() {
+            self.undo_record(record)?;
+        }
+
         self.write_log_record(
             NtfsLogOperation::CompensationLogRecord,
             NtfsLogOperation::Noop,
@@ -613,19 +735,112 @@ impl NtfsJournalWriter {
         )?;
 
         if let Some(txn) = self.transactions.get_mut(&transaction_id) {
-            txn.state = TransactionStateEnum::Committed; // Mark as done
+            txn.state = TransactionStateEnum::Committed; // Mark as finished
         }
 
         Ok(())
     }
 
-    /// Update restart area and write to disk
+    /// Encode a valid, USA-protected RSTR page carrying the current LSN.
+    fn encode_restart_page(&self, lsn: u64, clean: bool) -> Result<Vec<u8>, Error> {
+        let page_size = self.sys_page_size as usize;
+        if page_size < RESTART_HEADER_SIZE
+            || page_size > LOG_PAGE_SIZE
+            || !page_size.is_power_of_two()
+        {
+            return Err(Error::InvalidPageSize);
+        }
+
+        let mut page = vec![0u8; page_size];
+        let restart_offset = RESTART_HEADER_SIZE
+            .checked_add(LOG_RECORD_PAGE_HEADER_SIZE)
+            .ok_or(Error::InvalidRestartArea)?; // 0x38, 8-byte aligned and past the USA
+        let usa_count = page_size / SECTOR_SIZE + 1;
+        let usa_end = RESTART_HEADER_SIZE
+            .checked_add(usa_count.checked_mul(2).ok_or(Error::InvalidFixup)?)
+            .ok_or(Error::InvalidFixup)?;
+        let area_len = RESTART_AREA_SIZE
+            .checked_add(LOG_CLIENT_RECORD_SIZE)
+            .ok_or(Error::InvalidRestartArea)?;
+        if restart_offset < usa_end
+            || restart_offset % 8 != 0
+            || restart_offset
+                .checked_add(area_len)
+                .ok_or(Error::InvalidRestartArea)?
+                > page_size
+        {
+            return Err(Error::InvalidRestartArea);
+        }
+
+        page[0..4].copy_from_slice(b"RSTR");
+        page[4..6].copy_from_slice(&(RESTART_HEADER_SIZE as u16).to_le_bytes());
+        page[6..8].copy_from_slice(&(usa_count as u16).to_le_bytes());
+        page[8..16].copy_from_slice(&lsn.to_le_bytes());
+        page[16..20].copy_from_slice(&(self.sys_page_size).to_le_bytes());
+        page[20..24].copy_from_slice(&(self.log_page_size).to_le_bytes());
+        page[24..26].copy_from_slice(&(restart_offset as u16).to_le_bytes());
+        page[26..28].copy_from_slice(&1u16.to_le_bytes());
+        page[28..30].copy_from_slice(&1u16.to_le_bytes());
+
+        let area = &mut page[restart_offset..restart_offset + RESTART_AREA_SIZE];
+        area[0..8].copy_from_slice(&lsn.to_le_bytes());
+        area[8..10].copy_from_slice(&1u16.to_le_bytes()); // log_clients
+        area[10..12].copy_from_slice(&0xFFFFu16.to_le_bytes()); // client_free_list
+        area[12..14].copy_from_slice(&0u16.to_le_bytes()); // client_in_use_list
+        area[14..16].copy_from_slice(&(if clean { VOLUME_IS_CLEAN } else { 0 }).to_le_bytes());
+        area[16..20].copy_from_slice(&self.seq_num_bits.to_le_bytes());
+        area[20..22].copy_from_slice(&(area_len as u16).to_le_bytes());
+        area[22..24].copy_from_slice(&(RESTART_AREA_SIZE as u16).to_le_bytes());
+        area[24..32].copy_from_slice(&self.log_file_size.to_le_bytes());
+        area[32..36].copy_from_slice(&0u32.to_le_bytes()); // last_lsn_data_len
+        area[36..38].copy_from_slice(&self.record_header_len.to_le_bytes());
+        area[38..40].copy_from_slice(&(self.data_off as u16).to_le_bytes());
+        area[40..44].copy_from_slice(&self.current_openlog_count.to_le_bytes());
+
+        let client_offset = restart_offset + RESTART_AREA_SIZE;
+        let client = &mut page[client_offset..client_offset + LOG_CLIENT_RECORD_SIZE];
+        client[0..8].copy_from_slice(&self.oldest_lsn.to_le_bytes());
+        client[8..16].copy_from_slice(&lsn.to_le_bytes());
+        client[16..18].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        client[18..20].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        client[20..22].copy_from_slice(&self.client_seq.to_le_bytes());
+        client[22..26].copy_from_slice(&16u32.to_le_bytes());
+        for (index, unit) in self.client_id.iter().enumerate() {
+            client[26 + index * 2..28 + index * 2].copy_from_slice(&(*unit as u16).to_le_bytes());
+        }
+
+        // Multi-sector transfer protection, identical to the RCRD helper.
+        page[RESTART_HEADER_SIZE..RESTART_HEADER_SIZE + 2]
+            .copy_from_slice(&self.update_sequence.to_le_bytes());
+        for sector in 1..usa_count {
+            let trailer = sector
+                .checked_mul(SECTOR_SIZE)
+                .and_then(|start| start.checked_sub(2))
+                .ok_or(Error::InvalidFixup)?;
+            let usa_entry = RESTART_HEADER_SIZE + sector * 2;
+            let original = [page[trailer], page[trailer + 1]];
+            page[usa_entry..usa_entry + 2].copy_from_slice(&original);
+            page[trailer..trailer + 2].copy_from_slice(&self.update_sequence.to_le_bytes());
+        }
+
+        Ok(page)
+    }
+
+    /// Persist a checkpoint into both duplicated restart pages.
     pub fn checkpoint(&mut self) -> Result<(), Error> {
         self.restart_area.current_lsn = self.last_lsn;
         self.restart_area.open_log_count = self.current_openlog_count;
+        if let Some(client) = self.restart_area.clients.first_mut() {
+            client.restart_lsn = self.last_lsn;
+        }
 
-        // Serialize restart area and write to both restart pages
-        // This would write to the first two log pages (RSTR pages)
+        // A checkpoint is only issued after all home-metadata writes for the
+        // covered records have been flushed, so the committed page is clean.
+        let lsn = self.last_lsn;
+        let page = self.encode_restart_page(lsn, true)?;
+        self.write_page_at_vbo(0, &page)?;
+        self.write_page_at_vbo(self.sys_page_size, &page)?;
+        self.device.flush().map_err(|_| Error::IoError)?;
         Ok(())
     }
 
@@ -658,14 +873,13 @@ impl NtfsJournalWriter {
         Ok(page)
     }
 
-    /// Read all log records from the $LogFile starting from the oldest LSN
-    /// Returns a vector of (lsn, LogRecord) pairs in order
-    pub fn read_all_log_records(&mut self) -> Result<Vec<(u64, LogRecord<'static>)>, Error> {
+    /// Read all log records from the $LogFile starting from the oldest LSN.
+    /// Returns a vector of (lsn, owned record) pairs in scan order.
+    pub fn read_all_log_records(&mut self) -> Result<Vec<(u64, OwnedLogRecord)>, Error> {
         let mut records = Vec::new();
         let mut vbo = self.first_page;
-        // Bound the scan: walking the whole 12.5 MB $LogFile with PIO is far
-        // too slow (thousands of sector reads). A clean volume has no records
-        // to recover, and any real log records live in the first few pages.
+        // Bound the scan: walking the whole $LogFile with PIO is needlessly
+        // slow and a wrapped ring must never be traversed twice.
         let max_pages: u32 = 64;
         let mut pages_scanned: u32 = 0;
 
@@ -673,37 +887,36 @@ impl NtfsJournalWriter {
             pages_scanned += 1;
             let page = self.read_log_page(vbo)?;
 
-            // Check if this is a valid RCRD page
+            // Empty/unused pages are skipped. A page that claims to be a log
+            // record page must pass full validation, otherwise we fail closed
+            // so recovery never writes based on a malformed image.
             if &page[..4] != b"RCRD" {
-                vbo = self.next_page_off(vbo);
+                let next = self.next_page_off(vbo);
+                if next <= vbo {
+                    break;
+                }
+                vbo = next;
                 continue;
             }
 
-            // Parse the record from the page
-            let data_off = usize::from(u16::from_le_bytes([page[24], page[25]]));
-            if data_off >= LOG_PAGE_SIZE {
-                vbo = self.next_page_off(vbo);
-                continue;
-            }
+            let page_record = parse_log_record_page(&page)?;
+            let record = parse_log_record(&page_record.record)?;
+            let owned_record = OwnedLogRecord {
+                lsn: record.lsn,
+                previous_lsn: record.previous_lsn,
+                undo_next_lsn: record.undo_next_lsn,
+                client_id: record.client_id,
+                transaction_id: record.transaction_id,
+                flags: record.flags,
+                client_data: record.client_data.to_vec(),
+            };
+            records.push((page_record.lsn, owned_record));
 
-            let record_area = &page[data_off..];
-            if let Ok(record) = parse_log_record(record_area) {
-                // Get LSN from page header
-                let lsn = u64::from_le_bytes([page[8], page[9], page[10], page[11], page[12], page[13], page[14], page[15]]);
-                // Convert borrowed record to owned
-                let owned_record = LogRecord {
-                    lsn: record.lsn,
-                    previous_lsn: record.previous_lsn,
-                    undo_next_lsn: record.undo_next_lsn,
-                    client_id: record.client_id,
-                    transaction_id: record.transaction_id,
-                    flags: record.flags,
-                    client_data: record.client_data.to_vec().leak(), // SAFETY: owned for recovery scope
-                };
-                records.push((lsn, owned_record));
+            let next = self.next_page_off(vbo);
+            if next <= vbo {
+                break;
             }
-
-            vbo = self.next_page_off(vbo);
+            vbo = next;
         }
 
         Ok(records)
@@ -717,13 +930,15 @@ impl NtfsJournalWriter {
     pub fn recover(&mut self) -> Result<RecoveryReport, Error> {
         let records = self.read_all_log_records()?;
 
-        if records.is_empty() {
-            return Ok(RecoveryReport {
-                records_scanned: 0,
-                transactions_redone: 0,
-                transactions_undone: 0,
-                errors: Vec::new(),
-            });
+        // Validate every record before touching the volume. A truncated image
+        // or an operation we cannot replay must abort recovery with no writes.
+        for (_, record) in &records {
+            self.operation_image(record)?;
+            if !is_supported_op(le16(&record.client_data, 0)?)
+                || !is_supported_op(le16(&record.client_data, 2)?)
+            {
+                return Err(Error::InvalidRecordType);
+            }
         }
 
         // Build transaction table from log records
@@ -779,7 +994,7 @@ impl NtfsJournalWriter {
         let mut errors = Vec::new();
 
         // Sort records by LSN for redo
-        let mut sorted_records: Vec<(u64, LogRecord<'static>)> = records.clone();
+        let mut sorted_records: Vec<(u64, OwnedLogRecord)> = records.clone();
         sorted_records.sort_by_key(|(lsn, _)| *lsn);
 
         for (lsn, record) in &sorted_records {
@@ -823,6 +1038,10 @@ impl NtfsJournalWriter {
             self.restart_area.current_lsn = *last_lsn;
         }
 
+        // All volume writes are complete: make them durable before callers
+        // consider the volume recovered.
+        self.device.flush().map_err(|_| Error::IoError)?;
+
         Ok(RecoveryReport {
             records_scanned: records.len(),
             transactions_redone,
@@ -831,164 +1050,225 @@ impl NtfsJournalWriter {
         })
     }
 
-    /// Redo a single log record: apply the redo data to the volume
-    fn redo_record(&self, record: &LogRecord<'static>) -> Result<(), Error> {
-        if record.client_data.len() < 2 {
+    /// Decode and bounds-check the LFS operation header carried by a record.
+    /// Nothing is written until this has succeeded.
+    fn operation_image<'a>(&self, record: &'a OwnedLogRecord) -> Result<TargetImage<'a>, Error> {
+        const OP_HEADER_SIZE: usize = 0x20;
+        let data = &record.client_data;
+        if data.len() < OP_HEADER_SIZE {
             return Err(Error::TruncatedRecord);
         }
 
-        let redo_op = u16::from_le_bytes([record.client_data[0], record.client_data[1]]);
+        let redo_off = usize::from(le16(data, 4)?);
+        let redo_len = usize::from(le16(data, 6)?);
+        let undo_off = usize::from(le16(data, 8)?);
+        let undo_len = usize::from(le16(data, 10)?);
+        let lcns_follow = usize::from(le16(data, 14)?);
+        let cluster_off = usize::from(le16(data, 20)?);
+        let target_vcn = le64(data, 24)?;
 
+        // Validate both images even when only one will be applied.
+        let redo = bounded_slice(data, redo_off, redo_len)?;
+        let undo = bounded_slice(data, undo_off, undo_len)?;
+
+        let lba = if lcns_follow > 0 {
+            let lcns_end = 32usize
+                .checked_add(lcns_follow.checked_mul(8).ok_or(Error::TruncatedRecord)?)
+                .ok_or(Error::TruncatedRecord)?;
+            if lcns_end > data.len() {
+                return Err(Error::TruncatedRecord);
+            }
+            le64(data, 32)?
+        } else {
+            // Resident operations carry no page LCN; the target VCN is the only
+            // address available in the record.
+            target_vcn
+        };
+
+        Ok(TargetImage {
+            lba,
+            offset: cluster_off,
+            redo,
+            undo,
+        })
+    }
+
+    /// Read-modify-write an image at `lba + offset`, then verify by read-back.
+    fn write_image(&mut self, lba: u64, offset: usize, bytes: &[u8]) -> Result<(), Error> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+
+        let sector_size = self.device.sector_size();
+        if sector_size == 0 || !sector_size.is_power_of_two() {
+            return Err(Error::IoError);
+        }
+        let end = offset.checked_add(bytes.len()).ok_or(Error::RecordTooLarge)?;
+        let first_sector = offset / sector_size;
+        let last_sector = end
+            .checked_add(sector_size - 1)
+            .ok_or(Error::RecordTooLarge)?
+            / sector_size;
+        let sector_count = last_sector - first_sector;
+        let buffer_len = sector_count
+            .checked_mul(sector_size)
+            .ok_or(Error::RecordTooLarge)?;
+        let start_lba = lba
+            .checked_add(first_sector as u64)
+            .ok_or(Error::IoError)?;
+
+        let mut buffer = vec![0u8; buffer_len];
+        self.device
+            .read_sectors(start_lba, &mut buffer)
+            .map_err(|_| Error::IoError)?;
+        let within = offset - first_sector * sector_size;
+        buffer[within..within + bytes.len()].copy_from_slice(bytes);
+        self.device
+            .write_sectors(start_lba, &buffer)
+            .map_err(|_| Error::IoError)?;
+
+        let mut verify = vec![0u8; buffer_len];
+        self.device
+            .read_sectors(start_lba, &mut verify)
+            .map_err(|_| Error::IoError)?;
+        if &verify[within..within + bytes.len()] != bytes {
+            return Err(Error::IoError);
+        }
+        Ok(())
+    }
+
+    fn apply_record_image(
+        &mut self,
+        record: &OwnedLogRecord,
+        undo: bool,
+    ) -> Result<(), Error> {
+        let image = self.operation_image(record)?;
+        let bytes = if undo { image.undo } else { image.redo };
+        self.write_image(image.lba, image.offset, bytes)
+    }
+
+    /// Redo a single log record: apply its after-image to the volume.
+    fn redo_record(&mut self, record: &OwnedLogRecord) -> Result<(), Error> {
+        let redo_op = le16(&record.client_data, 0)?;
         match redo_op {
-            0x05 => { // CreateAttribute
-                // Redo: create the attribute
-                self.apply_create_attribute(record)
-            }
-            0x06 => { // DeleteAttribute
-                // Redo: delete the attribute
-                self.apply_delete_attribute(record)
-            }
-            0x07 => { // UpdateResidentValue
-                // Redo: update resident attribute value
-                self.apply_update_resident_value(record)
-            }
-            0x08 => { // UpdateNonresidentValue
-                // Redo: update non-resident attribute value
-                self.apply_update_nonresident_value(record)
-            }
-            0x0C => { // AddIndexEntryRoot
-                // Redo: add index entry to root
-                self.apply_add_index_entry_root(record)
-            }
-            0x0D => { // DeleteIndexEntryRoot
-                // Redo: delete index entry from root
-                self.apply_delete_index_entry_root(record)
-            }
-            0x0E => { // AddIndexEntryAllocation
-                // Redo: add index entry to allocation
-                self.apply_add_index_entry_allocation(record)
-            }
-            0x0F => { // DeleteIndexEntryAllocation
-                // Redo: delete index entry from allocation
-                self.apply_delete_index_entry_allocation(record)
-            }
-            0x15 => { // SetBitsInNonresidentBitMap
-                // Redo: set bits in bitmap
-                self.apply_set_bits_bitmap(record)
-            }
-            0x16 => { // ClearBitsInNonresidentBitMap
-                // Redo: clear bits in bitmap
-                self.apply_clear_bits_bitmap(record)
-            }
-            0x1A => { // CommitTransaction - nothing to redo
-                Ok(())
-            }
-            0x01 => { // CompensationLogRecord - nothing to redo
-                Ok(())
-            }
-            _ => {
-                // Unknown operation - skip
-                Ok(())
-            }
+            // A Noop still carries a raw after-image in some callers; an
+            // empty image makes this a harmless no-op.
+            0x00 => self.apply_record_image(record, false),
+            0x01 | 0x1A => Ok(()), // Compensation / commit have no image
+            0x05 => self.apply_create_attribute(record, false),
+            0x06 => self.apply_delete_attribute(record, false),
+            0x07 => self.apply_update_resident_value(record, false),
+            0x08 => self.apply_update_nonresident_value(record, false),
+            0x0C => self.apply_add_index_entry_root(record, false),
+            0x0D => self.apply_delete_index_entry_root(record, false),
+            0x0E => self.apply_add_index_entry_allocation(record, false),
+            0x0F => self.apply_delete_index_entry_allocation(record, false),
+            0x15 => self.apply_set_bits_bitmap(record, false),
+            0x16 => self.apply_clear_bits_bitmap(record, false),
+            _ => Err(Error::InvalidRecordType),
         }
     }
 
-    /// Undo a single log record: apply the undo data to reverse the operation
-    fn undo_record(&self, record: &LogRecord<'static>) -> Result<(), Error> {
-        if record.client_data.len() < 4 {
-            return Err(Error::TruncatedRecord);
-        }
-
-        let undo_op = u16::from_le_bytes([record.client_data[2], record.client_data[3]]);
-
+    /// Undo a single log record: apply its before-image to the volume.
+    fn undo_record(&mut self, record: &OwnedLogRecord) -> Result<(), Error> {
+        let undo_op = le16(&record.client_data, 2)?;
         match undo_op {
-            0x05 => { // CreateAttribute - undo is delete
-                self.apply_delete_attribute(record)
-            }
-            0x06 => { // DeleteAttribute - undo is create
-                self.apply_create_attribute(record)
-            }
-            0x07 => { // UpdateResidentValue - undo is restore old value
-                self.apply_update_resident_value(record)
-            }
-            0x08 => { // UpdateNonresidentValue - undo is restore old value
-                self.apply_update_nonresident_value(record)
-            }
-            0x0C => { // AddIndexEntryRoot - undo is delete
-                self.apply_delete_index_entry_root(record)
-            }
-            0x0D => { // DeleteIndexEntryRoot - undo is add
-                self.apply_add_index_entry_root(record)
-            }
-            0x0E => { // AddIndexEntryAllocation - undo is delete
-                self.apply_delete_index_entry_allocation(record)
-            }
-            0x0F => { // DeleteIndexEntryAllocation - undo is add
-                self.apply_add_index_entry_allocation(record)
-            }
-            0x15 => { // SetBitsInNonresidentBitMap - undo is clear
-                self.apply_clear_bits_bitmap(record)
-            }
-            0x16 => { // ClearBitsInNonresidentBitMap - undo is set
-                self.apply_set_bits_bitmap(record)
-            }
-            _ => {
-                // Unknown operation - skip
-                Ok(())
-            }
+            0x00 => self.apply_record_image(record, true),
+            0x01 | 0x1A => Ok(()),
+            0x05 => self.apply_delete_attribute(record, true),
+            0x06 => self.apply_create_attribute(record, true),
+            0x07 => self.apply_update_resident_value(record, true),
+            0x08 => self.apply_update_nonresident_value(record, true),
+            0x0C => self.apply_delete_index_entry_root(record, true),
+            0x0D => self.apply_add_index_entry_root(record, true),
+            0x0E => self.apply_delete_index_entry_allocation(record, true),
+            0x0F => self.apply_add_index_entry_allocation(record, true),
+            0x15 => self.apply_clear_bits_bitmap(record, true),
+            0x16 => self.apply_set_bits_bitmap(record, true),
+            _ => Err(Error::InvalidRecordType),
         }
     }
 
-    // Individual operation apply methods - these modify the volume metadata
-    fn apply_create_attribute(&self, _record: &LogRecord<'static>) -> Result<(), Error> {
-        // Create attribute on the target MFT record
-        // Implementation depends on the specific attribute type
-        Ok(())
+    // Every operation writes the validated image selected by its caller.
+    // Redo uses the after-image; undo uses the before-image.
+    fn apply_create_attribute(
+        &mut self,
+        record: &OwnedLogRecord,
+        undo: bool,
+    ) -> Result<(), Error> {
+        self.apply_record_image(record, undo)
     }
 
-    fn apply_delete_attribute(&self, _record: &LogRecord<'static>) -> Result<(), Error> {
-        // Delete attribute from the target MFT record
-        Ok(())
+    fn apply_delete_attribute(
+        &mut self,
+        record: &OwnedLogRecord,
+        undo: bool,
+    ) -> Result<(), Error> {
+        self.apply_record_image(record, undo)
     }
 
-    fn apply_update_resident_value(&self, _record: &LogRecord<'static>) -> Result<(), Error> {
-        // Update resident attribute value
-        Ok(())
+    fn apply_update_resident_value(
+        &mut self,
+        record: &OwnedLogRecord,
+        undo: bool,
+    ) -> Result<(), Error> {
+        self.apply_record_image(record, undo)
     }
 
-    fn apply_update_nonresident_value(&self, _record: &LogRecord<'static>) -> Result<(), Error> {
-        // Update non-resident attribute value
-        Ok(())
+    fn apply_update_nonresident_value(
+        &mut self,
+        record: &OwnedLogRecord,
+        undo: bool,
+    ) -> Result<(), Error> {
+        self.apply_record_image(record, undo)
     }
 
-    fn apply_add_index_entry_root(&self, _record: &LogRecord<'static>) -> Result<(), Error> {
-        // Add index entry to $INDEX_ROOT
-        Ok(())
+    fn apply_add_index_entry_root(
+        &mut self,
+        record: &OwnedLogRecord,
+        undo: bool,
+    ) -> Result<(), Error> {
+        self.apply_record_image(record, undo)
     }
 
-    fn apply_delete_index_entry_root(&self, _record: &LogRecord<'static>) -> Result<(), Error> {
-        // Delete index entry from $INDEX_ROOT
-        Ok(())
+    fn apply_delete_index_entry_root(
+        &mut self,
+        record: &OwnedLogRecord,
+        undo: bool,
+    ) -> Result<(), Error> {
+        self.apply_record_image(record, undo)
     }
 
-    fn apply_add_index_entry_allocation(&self, _record: &LogRecord<'static>) -> Result<(), Error> {
-        // Add index entry to $INDEX_ALLOCATION
-        Ok(())
+    fn apply_add_index_entry_allocation(
+        &mut self,
+        record: &OwnedLogRecord,
+        undo: bool,
+    ) -> Result<(), Error> {
+        self.apply_record_image(record, undo)
     }
 
-    fn apply_delete_index_entry_allocation(&self, _record: &LogRecord<'static>) -> Result<(), Error> {
-        // Delete index entry from $INDEX_ALLOCATION
-        Ok(())
+    fn apply_delete_index_entry_allocation(
+        &mut self,
+        record: &OwnedLogRecord,
+        undo: bool,
+    ) -> Result<(), Error> {
+        self.apply_record_image(record, undo)
     }
 
-    fn apply_set_bits_bitmap(&self, _record: &LogRecord<'static>) -> Result<(), Error> {
-        // Set bits in non-resident bitmap
-        Ok(())
+    fn apply_set_bits_bitmap(
+        &mut self,
+        record: &OwnedLogRecord,
+        undo: bool,
+    ) -> Result<(), Error> {
+        self.apply_record_image(record, undo)
     }
 
-    fn apply_clear_bits_bitmap(&self, _record: &LogRecord<'static>) -> Result<(), Error> {
-        // Clear bits in non-resident bitmap
-        Ok(())
+    fn apply_clear_bits_bitmap(
+        &mut self,
+        record: &OwnedLogRecord,
+        undo: bool,
+    ) -> Result<(), Error> {
+        self.apply_record_image(record, undo)
     }
 }
 
@@ -1125,17 +1405,29 @@ impl LogPageWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use viva_uefi_ntfs::block::MemBlockDevice;
+
+    fn new_writer() -> NtfsJournalWriter {
+        let device = Box::new(MemBlockDevice::new(4 * 1024 * 1024, SECTOR_SIZE));
+        NtfsJournalWriter::new(
+            device,
+            4 * 1024 * 1024,
+            LOG_PAGE_SIZE as u32,
+            LOG_PAGE_SIZE as u32,
+        )
+        .unwrap()
+    }
 
     #[test]
     fn test_journal_writer_creation() {
-        let writer = NtfsJournalWriter::new(4 * 1024 * 1024, 4096, 4096).unwrap();
+        let writer = new_writer();
         assert_eq!(writer.log_page_size, 4096);
         assert_eq!(writer.client_id, *b"NTFS");
     }
 
     #[test]
     fn test_lsn_allocation() {
-        let mut writer = NtfsJournalWriter::new(4 * 1024 * 1024, 4096, 4096).unwrap();
+        let mut writer = new_writer();
         let lsn1 = writer.allocate_lsn();
         let lsn2 = writer.allocate_lsn();
         assert_eq!(lsn2, lsn1 + 1);
@@ -1143,7 +1435,7 @@ mod tests {
 
     #[test]
     fn test_transaction_lifecycle() {
-        let mut writer = NtfsJournalWriter::new(4 * 1024 * 1024, 4096, 4096).unwrap();
+        let mut writer = new_writer();
         let txn_id = writer.begin_transaction();
         assert!(writer.transactions.contains_key(&txn_id));
 
@@ -1160,5 +1452,109 @@ mod tests {
         let page = page_writer.finalize();
         assert_eq!(page.len(), LOG_PAGE_SIZE);
         assert_eq!(&page[..4], b"RCRD");
+    }
+
+    #[test]
+    fn test_redo_applies_after_image() {
+        let mut writer = new_writer();
+        let txn_id = writer.begin_transaction();
+        writer
+            .write_log_record(
+                NtfsLogOperation::UpdateResidentValue,
+                NtfsLogOperation::Noop,
+                &[0xAB; 64],
+                &[0xCD; 64],
+                0,
+                0,
+                &[16],
+                txn_id,
+            )
+            .unwrap();
+        writer.commit_transaction(txn_id).unwrap();
+
+        let report = writer.recover().unwrap();
+        assert!(report.errors.is_empty());
+        assert_eq!(report.transactions_redone, 2); // operation + commit
+        let page = writer.read_log_page(16 * SECTOR_SIZE as u32).unwrap();
+        assert!(page[..64].iter().all(|byte| *byte == 0xAB));
+    }
+
+    #[test]
+    fn test_undo_applies_before_image_in_reverse_order() {
+        let mut writer = new_writer();
+        let txn_id = writer.begin_transaction();
+        writer
+            .write_log_record(
+                NtfsLogOperation::UpdateResidentValue,
+                NtfsLogOperation::Noop,
+                &[0xAB; 64],
+                &[0xCD; 64],
+                0,
+                0,
+                &[16],
+                txn_id,
+            )
+            .unwrap();
+        let other = writer.begin_transaction();
+        writer
+            .write_log_record(
+                NtfsLogOperation::UpdateResidentValue,
+                NtfsLogOperation::Noop,
+                &[0x12; 64],
+                &[0x34; 64],
+                0,
+                0,
+                &[16],
+                other,
+            )
+            .unwrap();
+
+        let report = writer.recover().unwrap();
+        assert!(report.errors.is_empty());
+        // Reverse LSN order: the first transaction's before-image wins.
+        let page = writer.read_log_page(16 * SECTOR_SIZE as u32).unwrap();
+        assert!(page[..64].iter().all(|byte| *byte == 0xCD));
+    }
+
+    #[test]
+    fn test_abort_applies_before_image() {
+        let mut writer = new_writer();
+        let txn_id = writer.begin_transaction();
+        writer
+            .write_log_record(
+                NtfsLogOperation::CreateAttribute,
+                NtfsLogOperation::DeleteAttribute,
+                &[0xAB; 64],
+                &[0xCD; 64],
+                0,
+                0,
+                &[24],
+                txn_id,
+            )
+            .unwrap();
+        writer.abort_transaction(txn_id).unwrap();
+        let page = writer.read_log_page(24 * SECTOR_SIZE as u32).unwrap();
+        assert!(page[..64].iter().all(|byte| *byte == 0xCD));
+    }
+
+    #[test]
+    fn test_checkpoint_writes_clean_restart_pages() {
+        let mut writer = new_writer();
+        writer.checkpoint().unwrap();
+        for vbo in [0, LOG_PAGE_SIZE as u32] {
+            let page = writer.read_log_page(vbo).unwrap();
+            let parsed = crate::ntfs_journal::parse_restart_page(&page).unwrap();
+            assert!(parsed.volume_is_clean);
+            assert_eq!(parsed.current_lsn, writer.last_lsn);
+        }
+    }
+
+    #[test]
+    fn test_malformed_record_page_is_refused_without_writes() {
+        let mut writer = new_writer();
+        let mut page = vec![0u8; LOG_PAGE_SIZE];
+        page[..4].copy_from_slice(b"RCRD");
+        writer.write_log_page(&page).unwrap();
+        assert!(writer.recover().is_err());
     }
 }

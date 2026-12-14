@@ -42,6 +42,11 @@ fn configure_wal_region(partition: &crate::partition::Partition) -> Result<(), M
     crate::debug_write(" disk_sectors=");
     crate::debug_write_decimal(disk_sectors);
     crate::debug_write("\n");
+    // Any unallocated sectors after the WAL are the spare pool for bad-sector
+    // remapping (the first four sectors of that pool hold the remap table).
+    let spare_base = volume_end + WAL_SECTOR_COUNT;
+    let spare_count = disk_sectors.saturating_sub(spare_base);
+    crate::bad_sectors::init(spare_base, spare_count);
     WAL_START_LBA.store(volume_end, Ordering::Release);
     Ok(())
 }

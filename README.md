@@ -268,11 +268,17 @@ region (the 8 MiB BSS array is only a fallback). `$Bitmap` is still materialized
 eagerly by the NTFS crate, but mount now bounds its size against half the real
 heap and refuses oversized volumes with `VolumeTooLarge` rather than aborting.
 
+`$LogFile` redo/undo is now implemented in `ntfs_journal_writer.rs` (verified
+by 18 host tests): records apply before/after images with read-back checks,
+undo runs in reverse LSN order, and checkpoint writes a clean RSTR page. A
+block-level bad-sector remapper (`bad_sectors.rs`) retires failed sectors to a
+reserved spare pool and transparently redirects later reads; it has host tests.
+
 Still outstanding: a genuinely Windows-hibernated volume (the fixture uses a
-crafted `HIBR` header; Windows keeps `C:\hiberfil.sys` locked even through a VSS
-snapshot, so a genuine copy could not be obtained on this host), NVMe support
-(AHCI is partially implemented), bad-sector relocation, and full `$LogFile`
-append/replay/undo (the WAL is the chosen crash-consistency backend instead). `chkdsk`, space/count queries and unsupported metadata
+crafted `HIBR` header; Windows keeps `C:\hiberfil.sys` locked even through a
+VSS snapshot, so a genuine copy could not be obtained on this host). The NVMe
+driver detects and enables the controller under QEMU but I/O queue creation is
+currently rejected with "Invalid Queue Size", so NVMe is not yet usable. `chkdsk`, space/count queries and unsupported metadata
 operations return explicit errors rather than RAMFS-derived values.
 **M10 is still incomplete:** do not use this kernel for daily storage or modify
 valuable NTFS disks.
