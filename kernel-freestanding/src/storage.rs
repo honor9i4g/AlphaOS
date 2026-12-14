@@ -1330,7 +1330,7 @@ fn nvme_identify_namespace(nsid: u32) -> Option<u64> {
     cmd.cdw0 = NVME_ADMIN_IDENTIFY | (3u32 << 16);
     cmd.nsid = nsid;
     cmd.prp1 = NVME_DATA_PHYS.load(Ordering::Relaxed);
-    cmd.cdw10 = 1; // CNS = 1: Identify Namespace
+    cmd.cdw10 = 0; // CNS = 0: Identify Namespace (1 is Identify Controller)
     if !nvme_admin_ok(&cmd, "identify namespace") {
         return None;
     }
@@ -1341,7 +1341,8 @@ fn nvme_identify_namespace(nsid: u32) -> Option<u64> {
     }
     let nsze = u64::from_le_bytes(nsze_bytes);
 
-    let flba = unsafe { nvme_data_read_u8(24) } & 0x0F;
+    // flbas is at byte 26 of Identify Namespace (byte 24 is nsfeat).
+    let flba = unsafe { nvme_data_read_u8(26) } & 0x0F;
     let lbaf_offset = 128 + (flba as usize) * 4;
     let mut lbaf_bytes = [0u8; 4];
     for (i, byte) in lbaf_bytes.iter_mut().enumerate() {
@@ -1434,7 +1435,9 @@ fn nvme_init_controller() -> Option<u64> {
 
     // CC: IOSQES = 6 (64 bytes), IOCQES = 4 (16 bytes), EN = 1. EN is written
     // last; the queue registers above must be set while the controller is off.
-    nvme_mmio_write32(NVME_CC, 1 | (6u32 << 16) | (4u32 << 24));
+    // CC: IOSQES = 6 (64-byte SQE) at bit 16, IOCQES = 4 (16-byte CQE) at
+    // bit 20 (NOT bit 24). EN (bit 0) is written last.
+    nvme_mmio_write32(NVME_CC, 1 | (6u32 << 16) | (4u32 << 20));
     let mut ready = false;
     for _ in 0..100_000_000u64 {
         if nvme_mmio_read32(NVME_CSTS) & 1 != 0 {

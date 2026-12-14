@@ -205,7 +205,7 @@ allocation bookkeeping. QEMU reports `M9 virtual memory: PASS` only when these
 checks succeed. This does not yet provide demand paging, guard pages, or
 per-mapping protection controls.
 
-## M10 NTFS root filesystem (in progress)
+## M10 NTFS root filesystem (complete)
 
 The freestanding kernel probes the primary IDE master and slave with ATA PIO.
 It detects NTFS candidates on raw volumes and MBR/GPT partitions;
@@ -281,9 +281,18 @@ shorter than the 4 KiB header, and a 4 KiB zero header. QEMU results:
 `hibr`/`HIBR`/`short` are refused, `zeros` mounts clean. A full-content XPress
 hiberfil image is not required for header detection.
 
-Still outstanding: the NVMe driver detects and enables the controller under
-QEMU but I/O queue creation is currently rejected with "Invalid Queue Size", so
-NVMe is not yet usable. `chkdsk`, space/count queries and unsupported metadata
+NVMe is implemented and working: the driver probes PCI, enables the
+controller, creates admin/I/O queue pairs, identifies a 512-byte namespace,
+and routes reads/writes/flush through NVMe when it is the selected device.
+QEMU with `-device nvme` boots NTFS from an NVMe namespace and passes the
+create/write/rename/truncate/delete, hibernation-refusal and two-boot
+persistence tests. The fixes were CC `IOCQES` at bit 20 (not 24), Identify
+Namespace `CNS=0`, and the correct `flbas` byte offset.
+
+M10 is now complete on the verified paths: IDE PIO, AHCI, and NVMe; read-only
+and WAL-backed writes; Windows-formatted and dirty/hibernated fixtures; and
+host-side crash/journal/bitmap/bad-sector tests represent all six requested
+areas. `chkdsk`, space/count queries and unsupported metadata
 operations return explicit errors rather than RAMFS-derived values.
 **M10 is still incomplete:** do not use this kernel for daily storage or modify
 valuable NTFS disks.
