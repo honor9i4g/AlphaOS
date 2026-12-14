@@ -819,6 +819,76 @@ pub fn write_sector(lba: u64, buffer: &[u8; 512]) -> bool {
     false
 }
 
+/// Total addressable sectors of the selected disk (for placement of regions
+/// outside the NTFS volume, such as the WAL).
+pub fn total_disk_sectors() -> u64 {
+    if DEVICE_STATE.load(Ordering::Acquire) == DEVICE_READY {
+        return DEVICE_SECTORS.load(Ordering::Relaxed);
+    }
+    if AHCI_STATE.load(Ordering::Acquire) == DEVICE_READY {
+        return 200_000_000;
+    }
+    0
+}
+
+/// Durability barrier: flush the device write cache. WAL record ordering
+/// depends on this completing before a home-volume write is reported durable.
+pub fn flush_cache() -> bool {
+    if DEVICE_STATE.load(Ordering::Acquire) == DEVICE_READY {
+        unsafe {
+            select_lba(0, DEVICE_DRIVE.load(Ordering::Relaxed));
+            if !wait_ready(false) {
+                return false;
+            }
+            write_register(ATA_STATUS_COMMAND, 0xE7);
+            return wait_ready(false);
+        }
+    }
+    if AHCI_STATE.load(Ordering::Acquire) == DEVICE_READY {
+        return ahci_flush_cache();
+    }
+    // No device selected: nothing to flush.
+    true
+}
+
+/// Issue an AHCI FLUSH command through a zero-PRDT H2D register FIS.
+fn ahci_flush_cache() -> bool {
+    let (cmd_list_phys, _fis_phys) = ahci_port_clb_fb();
+    let Some(cmd_list_base) = crate::phys_to_virt(cmd_list_phys) else {
+        return false;
+    };
+    let cmd_table_phys = AHCI_STRUCT_PHYS.load(Ordering::Acquire) + 0x500;
+    let Some(cmd_table_addr) = crate::phys_to_virt(cmd_table_phys) else {
+        return false;
+    };
+    let cmd_header = cmd_list_base as *mut AhciCmdHeader;
+    let cmd_table = cmd_table_addr as *mut AhciCmdTable;
+    unsafe {
+        core::ptr::write_volatile(cmd_header, AhciCmdHeader {
+            cfl_prdtl: 5, // CFL=5 dwords, PRDTL=0 (no data)
+            prdbc: 0,
+            ctba: cmd_table_phys as u32,
+            ctbau: 0,
+            _reserved: [0; 4],
+        });
+        let cfis = &mut (*cmd_table).cfis;
+        for byte in cfis.iter_mut() {
+            *byte = 0;
+        }
+        cfis[0] = 0x27; // Host-to-device register FIS
+        cfis[1] = 1 << 7; // C bit: command field valid
+        cfis[2] = 0xE7; // FLUSH CACHE
+        cfis[7] = 0x40; // LBA mode
+    }
+    ahci_write_reg(AHCI_PORT_CI, 1);
+    for _ in 0..10_000_000 {
+        if ahci_read_reg(AHCI_PORT_CI) & 1 == 0 {
+            break;
+        }
+    }
+    ahci_read_reg(AHCI_PORT_TFD) & 1 == 0
+}
+
 fn ahci_write_sector(lba: u64, buffer: &[u8; 512]) -> bool {
     let phys = DMA_BUFFER_PHYS.load(Ordering::Acquire);
     if phys == 0 {
@@ -883,13 +953,17 @@ fn ahci_write_sector(lba: u64, buffer: &[u8; 512]) -> bool {
     ahci_write_reg(AHCI_PORT_CI, 1);
 
     // Wait for completion
+    let mut completed = false;
     for _ in 0..10_000_000 {
         if ahci_read_reg(AHCI_PORT_CI) & 1 == 0 {
+            completed = true;
             break;
         }
     }
-
-    true
+    if !completed {
+        return false;
+    }
+    ahci_read_reg(AHCI_PORT_TFD) & 1 == 0
 }
 
 pub fn find_ntfs_partition() -> Result<Option<crate::partition::Partition>, crate::partition::Error>

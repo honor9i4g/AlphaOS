@@ -11,6 +11,10 @@ Two separate tools:
 that contact the kernel through the runtime's `kcmd` command channel. Terminals
 (acc, aect) are normal `.alphx` apps too.
 
+**Runtime scope:** QEMU is the only OS runtime. These tools run on the host
+build/test bench only; the live OS terminal is the in-kernel ACC console inside
+the VM (`-serial stdio`). Do not open a WSL `ars` terminal to operate the OS.
+
 ## Files
 - `alphx.h` — format + runtime API
 - `axb` — builder **shell script** (uses `gcc`, `objcopy`, shell `printf`; not an ELF)

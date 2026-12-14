@@ -437,6 +437,7 @@ struct KernelThread {
     exited: bool,
     saved_rsp: u64,
     entry: Option<extern "C" fn()>,
+    fpu_state: FpuState,
 }
 
 impl KernelThread {
@@ -447,6 +448,7 @@ impl KernelThread {
             exited: false,
             saved_rsp: 0,
             entry: None,
+            fpu_state: FpuState::empty(),
         }
     }
 }
@@ -472,6 +474,7 @@ static mut USER_FPU_STATES: [FpuState; MAX_SPAWNED] =
     [const { FpuState::empty() }; MAX_SPAWNED];
 static mut KERNEL_THREAD_CURRENT: usize = usize::MAX;
 static mut KERNEL_THREAD_SCHEDULER_RSP: u64 = 0;
+static mut KERNEL_THREAD_SCHEDULER_FPU: FpuState = FpuState::empty();
 static mut SCHEDULER_CURSOR: usize = MAX_SPAWNED - 1;
 static NEXT_SPAWN_PID: AtomicU64 = AtomicU64::new(2);
 static CURRENT_PID: AtomicU64 = AtomicU64::new(0);
@@ -491,6 +494,15 @@ static USER_FAULT_TEST_EXITS: AtomicU64 = AtomicU64::new(0);
 static USER_FAULT_TEST_FAILURES: AtomicU64 = AtomicU64::new(0);
 static KERNEL_THREAD_TEST_A: AtomicU64 = AtomicU64::new(0);
 static KERNEL_THREAD_TEST_B: AtomicU64 = AtomicU64::new(0);
+#[used]
+#[unsafe(no_mangle)]
+static KERNEL_THREAD_FPU_TEST_A: AtomicU64 = AtomicU64::new(0);
+#[used]
+#[unsafe(no_mangle)]
+static KERNEL_THREAD_FPU_TEST_B: AtomicU64 = AtomicU64::new(0);
+#[used]
+#[unsafe(no_mangle)]
+static KERNEL_THREAD_FPU_TEST_FAILURES: AtomicU64 = AtomicU64::new(0);
 static MEMORY_TEST_RUNS: AtomicU64 = AtomicU64::new(0);
 static MEMORY_TEST_FAILURES: AtomicU64 = AtomicU64::new(0);
 
@@ -1745,13 +1757,61 @@ global_asm!(
     "push r14",
     "push r15",
     "mov qword ptr [rsi], rsp",
+    "fxsave64 [rdx]",
     "mov rsp, rdi",
+    "fxrstor64 [rcx]",
     "pop r15",
     "pop r14",
     "pop r13",
     "pop r12",
     "pop rbp",
     "pop rbx",
+    "ret",
+    ".global kernel_thread_fpu_test_a",
+    "kernel_thread_fpu_test_a:",
+    "sub rsp, 24",
+    "mov rax, 0x1122334455667788",
+    "movq xmm0, rax",
+    "fld1",
+    "call kernel_thread_yield",
+    "movq rax, xmm0",
+    "mov rbx, 0x1122334455667788",
+    "cmp rax, rbx",
+    "jne .Lkt_fpu_a_xmm_fail",
+    "fstp qword ptr [rsp]",
+    "mov rax, qword ptr [rsp]",
+    "mov rbx, 0x3ff0000000000000",
+    "cmp rax, rbx",
+    "jne .Lkt_fpu_a_x87_fail",
+    "add rsp, 24",
+    "lock inc qword ptr [rip + KERNEL_THREAD_FPU_TEST_A]",
+    "ret",
+    ".Lkt_fpu_a_xmm_fail:",
+    ".Lkt_fpu_a_x87_fail:",
+    "add rsp, 24",
+    "lock inc qword ptr [rip + KERNEL_THREAD_FPU_TEST_FAILURES]",
+    "ret",
+    ".global kernel_thread_fpu_test_b",
+    "kernel_thread_fpu_test_b:",
+    "sub rsp, 24",
+    "mov rax, 0x8877665544332211",
+    "movq xmm0, rax",
+    "fldz",
+    "call kernel_thread_yield",
+    "movq rax, xmm0",
+    "mov rbx, 0x8877665544332211",
+    "cmp rax, rbx",
+    "jne .Lkt_fpu_b_xmm_fail",
+    "fstp qword ptr [rsp]",
+    "cmp qword ptr [rsp], 0",
+    "jne .Lkt_fpu_b_x87_fail",
+    "add rsp, 24",
+    "lock inc qword ptr [rip + KERNEL_THREAD_FPU_TEST_B]",
+    "ret",
+    ".Lkt_fpu_b_xmm_fail:",
+    ".Lkt_fpu_b_x87_fail:",
+    "add rsp, 24",
+    "lock inc qword ptr [rip + KERNEL_THREAD_FPU_TEST_FAILURES]",
     "ret",
 );
 
@@ -1760,7 +1820,14 @@ unsafe extern "C" {
     fn run_user_with_resume(instruction_pointer: u64, stack_pointer: u64, address_space_root: u64);
     fn resume_user_with_context(context: *const UserContext, address_space_root: u64);
     fn kernel_exit_resume() -> !;
-    fn kernel_thread_context_switch(next_rsp: u64, old_rsp: *mut u64);
+    fn kernel_thread_context_switch(
+        next_rsp: u64,
+        old_rsp: *mut u64,
+        old_fpu: *mut FpuState,
+        new_fpu: *const FpuState,
+    );
+    safe fn kernel_thread_fpu_test_a();
+    safe fn kernel_thread_fpu_test_b();
     fn start_kernel_on_resume_stack() -> !;
     fn syscall_entry();
     static user_test_start: u8;
@@ -1794,6 +1861,80 @@ unsafe extern "C" {
 }
 
 
+
+fn ntfs_write_self_test() {
+    const SRC: &str = "/m10_write.txt";
+    const DST: &str = "/m10_renamed.txt";
+    let mut buf = [0u8; 32];
+
+    let ok = crate::ntfs::create_file(SRC).is_ok()
+        && crate::ntfs::write_at(SRC, 0, b"Hello NTFS!").is_ok()
+        && crate::ntfs::read_at(SRC, 0, &mut buf)
+            .map(|(n, _)| n == 11 && &buf[..n] == b"Hello NTFS!")
+            .unwrap_or(false)
+        && crate::ntfs::write_at(SRC, 11, b" appended").is_ok()
+        && crate::ntfs::read_at(SRC, 0, &mut buf)
+            .map(|(n, _)| n == 20 && &buf[..n] == b"Hello NTFS! appended")
+            .unwrap_or(false)
+        && crate::ntfs::rename_file(SRC, DST).is_ok()
+        && crate::ntfs::read_at(DST, 0, &mut buf)
+            .map(|(n, _)| n == 20 && &buf[..n] == b"Hello NTFS! appended")
+            .unwrap_or(false)
+        && crate::ntfs::truncate_file(DST, 5).is_ok()
+        && crate::ntfs::metadata(DST).map(|(size, _)| size == 5).unwrap_or(false)
+        && crate::ntfs::delete_file(DST).is_ok()
+        && matches!(
+            crate::ntfs::read_at(DST, 0, &mut buf),
+            Err(viva_uefi_ntfs::NtfsError::NotFound)
+        );
+
+    if ok {
+        serial::write("M10 NTFS create/write/append/rename/truncate/delete: PASS\r\n");
+    } else {
+        serial::write("M10 NTFS create/write/append/rename/truncate/delete: FAIL\r\n");
+    }
+
+    // Hibernation refusal: create a fabricated hiberfil.sys with a HIBR header
+    // through the real write path, then require mount_read_only to refuse it.
+    const HIBER: &str = "/hiberfil.sys";
+    let mut hiber = [0u8; 4096];
+    hiber[..4].copy_from_slice(b"HIBR");
+    let fixture_ok = crate::ntfs::create_file(HIBER).is_ok()
+        && crate::ntfs::write_at(HIBER, 0, &hiber).is_ok();
+    if fixture_ok {
+        let refused = matches!(
+            crate::ntfs::mount_read_only(),
+            Err(crate::ntfs::MountError::HibernatedVolume)
+        );
+        serial::write(if refused {
+            "M10 NTFS hibernated volume refusal: PASS\r\n"
+        } else {
+            "M10 NTFS hibernated volume refusal: FAIL\r\n"
+        });
+        let _ = crate::ntfs::delete_file(HIBER);
+        let _ = crate::ntfs::mount_read_write();
+    } else {
+        serial::write("M10 NTFS hibernated volume refusal: fixture failed\r\n");
+    }
+
+    // Reboot persistence marker: first boot writes it, later boots read it back.
+    const MARK: &str = "/m10_persist.txt";
+    let mut mbuf = [0u8; 16];
+    match crate::ntfs::read_at(MARK, 0, &mut mbuf) {
+        Ok((n, _)) if n == 7 && &mbuf[..n] == b"persist" => {
+            serial::write("M10 NTFS reboot persistence: PASS\r\n");
+        }
+        _ => {
+            let written = crate::ntfs::create_file(MARK).is_ok()
+                && crate::ntfs::write_at(MARK, 0, b"persist").is_ok();
+            serial::write(if written {
+                "M10 NTFS reboot persistence: marker written\r\n"
+            } else {
+                "M10 NTFS reboot persistence: marker write FAILED\r\n"
+            });
+        }
+    }
+}
 
 #[unsafe(no_mangle)]
 extern "C" fn kmain() -> ! {
@@ -1907,21 +2048,8 @@ extern "C" fn kmain() -> ! {
     // M10 self-test: mount NTFS, then exercise WAL-backed write/read/delete.
     // All output is text-only over the ACC serial console.
     match crate::ntfs::mount_read_write() {
-        Ok(()) => {
-            let data = b"Hello NTFS!";
-            if crate::ntfs::write_at("/test.txt", 0, data).is_ok() {
-                let mut buf = [0u8; 12];
-                if crate::ntfs::read_at("/test.txt", 0, &mut buf).map(|(n, _)| n == data.len() && &buf[..n] == data).unwrap_or(false) {
-                    serial::write("M10 NTFS WAL write/read: PASS\r\n");
-                    if crate::ntfs::delete_file("/test.txt").is_ok() {
-                        serial::write("M10 NTFS WAL delete: PASS\r\n");
-                    }
-                }
-            }
-        }
-        Err(_) => {
-            serial::write("M10 NTFS mount failed\r\n");
-        }
+        Ok(()) => ntfs_write_self_test(),
+        Err(_) => serial::write("M10 NTFS mount failed\r\n"),
     }
 
     // Alpha Command Center (ACC) terminal: text-only over serial.
@@ -2273,6 +2401,7 @@ extern "C" fn kernel_run_loop() {
                             debug_write("M10 NTFS root: /sbin/init not found\n");
                             debug_write("M7 lifecycle test skipped; no NTFS init to launch\n");
                             draw_kernel_thread_status(run_kernel_thread_self_test());
+                            draw_kernel_thread_fpu_status(run_kernel_thread_fpu_self_test());
                             if !queue_ipc_self_test() {
                                 draw_ipc_test_status(false);
                             }
@@ -2296,6 +2425,7 @@ extern "C" fn kernel_run_loop() {
                 draw_init_launcher_status(exit_code == 0);
                 draw_process_lifecycle_status(exit_code == 0);
                 draw_kernel_thread_status(run_kernel_thread_self_test());
+                draw_kernel_thread_fpu_status(run_kernel_thread_fpu_self_test());
                 if !queue_ipc_self_test() {
                     draw_ipc_test_status(false);
                 }
@@ -2577,6 +2707,41 @@ fn draw_kernel_thread_status(passed: bool) {
         console.pixel_format,
         Console::LEFT,
         152,
+        text,
+        red,
+        green,
+        0x40,
+    );
+}
+
+fn draw_kernel_thread_fpu_status(passed: bool) {
+    let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
+    if console.is_null() {
+        return;
+    }
+    let console = unsafe { &*console };
+    let (text, red, green) = if passed {
+        ("M11 kernel-thread FPU/SIMD: PASS", 0x40, 0xFF)
+    } else {
+        ("M11 kernel-thread FPU/SIMD: FAIL", 0xFF, 0x40)
+    };
+    debug_write(text);
+    debug_write("\n");
+    debug_write("M11 kernel-thread FPU task results: A=");
+    debug_write_decimal(KERNEL_THREAD_FPU_TEST_A.load(Ordering::Acquire));
+    debug_write(", B=");
+    debug_write_decimal(KERNEL_THREAD_FPU_TEST_B.load(Ordering::Acquire));
+    debug_write(", failures=");
+    debug_write_decimal(KERNEL_THREAD_FPU_TEST_FAILURES.load(Ordering::Acquire));
+    debug_write("\n");
+    draw_text(
+        console.address,
+        console.width,
+        console.height,
+        console.pitch,
+        console.pixel_format,
+        Console::LEFT,
+        168,
         text,
         red,
         green,
@@ -4169,24 +4334,16 @@ fn start_storage_self_test() {
     }
 }
 
-fn run_kernel_thread_self_test() -> bool {
-    KERNEL_THREAD_TEST_A.store(0, Ordering::Relaxed);
-    KERNEL_THREAD_TEST_B.store(0, Ordering::Relaxed);
+fn reset_kernel_thread_state() {
     unsafe {
         KERNEL_THREADS = [KernelThread::empty(); MAX_KERNEL_THREADS];
         KERNEL_THREAD_CURRENT = usize::MAX;
         KERNEL_THREAD_SCHEDULER_RSP = 0;
+        CURRENT_FPU_STATE_PTR = 0;
     }
+}
 
-    if !create_kernel_thread(kernel_thread_test_a)
-        || !create_kernel_thread(kernel_thread_test_b)
-    {
-        unsafe {
-            KERNEL_THREADS = [KernelThread::empty(); MAX_KERNEL_THREADS];
-        }
-        return false;
-    }
-
+fn schedule_kernel_threads() -> bool {
     let mut cursor = MAX_KERNEL_THREADS - 1;
     let mut switches = 0;
     while switches < 32 {
@@ -4194,8 +4351,7 @@ fn run_kernel_thread_self_test() -> bool {
         let mut next = None;
         unsafe {
             for index in 0..MAX_KERNEL_THREADS {
-                let thread = KERNEL_THREADS[index];
-                if thread.used && !thread.exited {
+                if KERNEL_THREADS[index].used && !KERNEL_THREADS[index].exited {
                     finished = false;
                 }
             }
@@ -4215,15 +4371,16 @@ fn run_kernel_thread_self_test() -> bool {
         };
 
         cursor = index;
-        let next_rsp = unsafe {
+        unsafe {
             KERNEL_THREAD_CURRENT = index;
             KERNEL_THREADS[index].ready = false;
-            KERNEL_THREADS[index].saved_rsp
-        };
-        unsafe {
+            CURRENT_FPU_STATE_PTR =
+                core::ptr::addr_of_mut!(KERNEL_THREADS[index].fpu_state) as *mut FpuState as u64;
             kernel_thread_context_switch(
-                next_rsp,
+                KERNEL_THREADS[index].saved_rsp,
                 core::ptr::addr_of_mut!(KERNEL_THREAD_SCHEDULER_RSP),
+                core::ptr::addr_of_mut!(KERNEL_THREAD_SCHEDULER_FPU),
+                core::ptr::addr_of!(KERNEL_THREADS[index].fpu_state),
             );
         }
         switches += 1;
@@ -4232,19 +4389,52 @@ fn run_kernel_thread_self_test() -> bool {
     let mut finished = true;
     unsafe {
         for index in 0..MAX_KERNEL_THREADS {
-            let thread = KERNEL_THREADS[index];
-            if thread.used && !thread.exited {
+            if KERNEL_THREADS[index].used && !KERNEL_THREADS[index].exited {
                 finished = false;
             }
         }
-        KERNEL_THREADS = [KernelThread::empty(); MAX_KERNEL_THREADS];
-        KERNEL_THREAD_CURRENT = usize::MAX;
-        KERNEL_THREAD_SCHEDULER_RSP = 0;
     }
-    finished
-        && switches >= 6
+    finished && switches >= 6
+}
+
+fn run_kernel_thread_self_test() -> bool {
+    KERNEL_THREAD_TEST_A.store(0, Ordering::Relaxed);
+    KERNEL_THREAD_TEST_B.store(0, Ordering::Relaxed);
+    reset_kernel_thread_state();
+
+    if !create_kernel_thread(kernel_thread_test_a) || !create_kernel_thread(kernel_thread_test_b) {
+        reset_kernel_thread_state();
+        return false;
+    }
+
+    let switched = schedule_kernel_threads();
+    let passed = switched
         && KERNEL_THREAD_TEST_A.load(Ordering::Acquire) == 3
-        && KERNEL_THREAD_TEST_B.load(Ordering::Acquire) == 3
+        && KERNEL_THREAD_TEST_B.load(Ordering::Acquire) == 3;
+    reset_kernel_thread_state();
+    passed
+}
+
+fn run_kernel_thread_fpu_self_test() -> bool {
+    KERNEL_THREAD_FPU_TEST_A.store(0, Ordering::Relaxed);
+    KERNEL_THREAD_FPU_TEST_B.store(0, Ordering::Relaxed);
+    KERNEL_THREAD_FPU_TEST_FAILURES.store(0, Ordering::Relaxed);
+    reset_kernel_thread_state();
+
+    if !create_kernel_thread(kernel_thread_fpu_test_a)
+        || !create_kernel_thread(kernel_thread_fpu_test_b)
+    {
+        reset_kernel_thread_state();
+        return false;
+    }
+
+    let switched = schedule_kernel_threads();
+    let passed = switched
+        && KERNEL_THREAD_FPU_TEST_A.load(Ordering::Acquire) == 1
+        && KERNEL_THREAD_FPU_TEST_B.load(Ordering::Acquire) == 1
+        && KERNEL_THREAD_FPU_TEST_FAILURES.load(Ordering::Acquire) == 0;
+    reset_kernel_thread_state();
+    passed
 }
 
 fn create_kernel_thread(entry: extern "C" fn()) -> bool {
@@ -4260,12 +4450,14 @@ fn create_kernel_thread(entry: extern "C" fn()) -> bool {
             initial_rsp.add(register).write(0);
         }
         initial_rsp.add(6).write(kernel_thread_bootstrap as usize as u64);
+        let fpu_state = core::ptr::addr_of!(DEFAULT_FPU_STATE).read();
         KERNEL_THREADS[index] = KernelThread {
             used: true,
             ready: true,
             exited: false,
             saved_rsp: initial_rsp as u64,
             entry: Some(entry),
+            fpu_state,
         };
     }
     true
@@ -4289,7 +4481,8 @@ extern "C" fn kernel_thread_bootstrap() -> ! {
     halt()
 }
 
-fn kernel_thread_yield() {
+#[unsafe(no_mangle)]
+extern "C" fn kernel_thread_yield() {
     let index = unsafe { KERNEL_THREAD_CURRENT };
     if index >= MAX_KERNEL_THREADS {
         halt();
@@ -4308,7 +4501,14 @@ fn kernel_thread_yield() {
         halt();
     }
     unsafe {
-        kernel_thread_context_switch(scheduler_rsp, saved_rsp);
+        CURRENT_FPU_STATE_PTR =
+            core::ptr::addr_of_mut!(KERNEL_THREAD_SCHEDULER_FPU) as *mut FpuState as u64;
+        kernel_thread_context_switch(
+            scheduler_rsp,
+            saved_rsp,
+            core::ptr::addr_of_mut!(KERNEL_THREADS[index].fpu_state),
+            core::ptr::addr_of!(KERNEL_THREAD_SCHEDULER_FPU),
+        );
     }
 }
 
@@ -4448,6 +4648,15 @@ fn syscall_setcwd(path_ptr: u64, path_len: u64) -> SyscallResult {
 
 fn syscall_mkdir(path_ptr: u64, path_len: u64) -> SyscallResult {
     if let Some(error) = reject_ntfs_mutation() { return error; }
+    if ntfs::is_mounted() {
+        let path = match user_read_path(path_ptr, path_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
+        let resolved = resolve_path(path); let rlen = resolved_len(&resolved);
+        let Some(p) = ntfs_path_arg(&resolved, rlen) else { return syscall_error(syscall::EINVAL) };
+        return match ntfs::create_dir(p) {
+            Ok(()) => SyscallResult::success(0),
+            Err(e) => syscall_error(ntfs_errno(e)),
+        };
+    }
     let path = match user_read_path(path_ptr, path_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
     let resolved = resolve_path(path); let rlen = resolved_len(&resolved);
     if find_fs(&resolved, rlen).is_some() { return syscall_error(syscall::EEXIST); }
@@ -4462,6 +4671,15 @@ fn syscall_mkdir(path_ptr: u64, path_len: u64) -> SyscallResult {
 
 fn syscall_rmdir(path_ptr: u64, path_len: u64) -> SyscallResult {
     if let Some(error) = reject_ntfs_mutation() { return error; }
+    if ntfs::is_mounted() {
+        let path = match user_read_path(path_ptr, path_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
+        let resolved = resolve_path(path); let rlen = resolved_len(&resolved);
+        let Some(p) = ntfs_path_arg(&resolved, rlen) else { return syscall_error(syscall::EINVAL) };
+        return match ntfs::remove_dir(p) {
+            Ok(()) => SyscallResult::success(0),
+            Err(e) => syscall_error(ntfs_errno(e)),
+        };
+    }
     let path = match user_read_path(path_ptr, path_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
     let resolved = resolve_path(path); let rlen = resolved_len(&resolved);
     if rlen == 1 && resolved[0] == b'/' { return syscall_error(syscall::EINVAL); }
@@ -4479,6 +4697,15 @@ fn syscall_rmdir(path_ptr: u64, path_len: u64) -> SyscallResult {
 
 fn syscall_unlink(path_ptr: u64, path_len: u64) -> SyscallResult {
     if let Some(error) = reject_ntfs_mutation() { return error; }
+    if ntfs::is_mounted() {
+        let path = match user_read_path(path_ptr, path_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
+        let resolved = resolve_path(path); let rlen = resolved_len(&resolved);
+        let Some(p) = ntfs_path_arg(&resolved, rlen) else { return syscall_error(syscall::EINVAL) };
+        return match ntfs::delete_file(p) {
+            Ok(()) => SyscallResult::success(0),
+            Err(e) => syscall_error(ntfs_errno(e)),
+        };
+    }
     let path = match user_read_path(path_ptr, path_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
     let resolved = resolve_path(path); let rlen = resolved_len(&resolved);
     let idx = match find_fs(&resolved, rlen) { Some(i)=>i, None=>return syscall_error(syscall::ENOENT) };
@@ -4490,6 +4717,19 @@ fn syscall_unlink(path_ptr: u64, path_len: u64) -> SyscallResult {
 
 fn syscall_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> SyscallResult {
     if let Some(error) = reject_ntfs_mutation() { return error; }
+    if ntfs::is_mounted() {
+        let oldp = match user_read_path(old_ptr, old_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
+        let newp = match user_read_path(new_ptr, new_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
+        let oldr = resolve_path(oldp); let oldl = resolved_len(&oldr);
+        let newr = resolve_path(newp); let newl = resolved_len(&newr);
+        let (Some(o), Some(n)) = (ntfs_path_arg(&oldr, oldl), ntfs_path_arg(&newr, newl)) else {
+            return syscall_error(syscall::EINVAL);
+        };
+        return match ntfs::rename_file(o, n) {
+            Ok(()) => SyscallResult::success(0),
+            Err(e) => syscall_error(ntfs_errno(e)),
+        };
+    }
     let oldp = match user_read_path(old_ptr, old_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
     let newp = match user_read_path(new_ptr, new_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
     let oldr = resolve_path(oldp); let oldl = resolved_len(&oldr);
@@ -4503,7 +4743,16 @@ fn syscall_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> Sys
 fn syscall_truncate_handle(handle: u64, length: u64) -> SyscallResult {
     let Some(slot) = file_handle_slot(handle) else { return syscall_error(syscall::EBADF); };
     let open_file = unsafe { OPEN_FILES[slot] };
-    if open_file.is_ntfs { return syscall_error(syscall::EROFS); }
+    if open_file.is_ntfs {
+        if !ntfs::is_writable() { return syscall_error(syscall::EROFS); }
+        let Ok(path) = core::str::from_utf8(&open_file.path[..open_file.path_len]) else {
+            return syscall_error(syscall::EINVAL);
+        };
+        return match ntfs::truncate_file(path, length) {
+            Ok(()) => SyscallResult::success(0),
+            Err(e) => syscall_error(ntfs_errno(e)),
+        };
+    }
     let fi = open_file.fs_index;
     if fi >= MAX_FS_FILES { return syscall_error(syscall::EBADF); }
     with_fs(|fs| {
@@ -5236,6 +5485,13 @@ fn syscall_file_truncate_path(path_ptr: u64, path_len: u64, length: u64) -> sysc
     if let Some(error) = reject_ntfs_mutation() { return error; }
     let path = match user_read_path(path_ptr, path_len) { Ok(p)=>p, Err(e)=>return syscall_error(e) };
     let resolved = resolve_path(path); let rlen = resolved_len(&resolved);
+    if ntfs::is_mounted() {
+        let Some(p) = ntfs_path_arg(&resolved, rlen) else { return syscall_error(syscall::EINVAL) };
+        return match ntfs::truncate_file(p, length) {
+            Ok(()) => SyscallResult::success(0),
+            Err(e) => syscall_error(ntfs_errno(e)),
+        };
+    }
     let idx = match find_fs(&resolved, rlen) { Some(i)=>i, None=>return syscall_error(syscall::ENOENT) };
     with_fs(|fs| {
         if fs[idx].is_dir { return syscall_error(syscall::EINVAL); }
@@ -8764,6 +9020,9 @@ fn storage_mount_fs() {
                 Err(ntfs::MountError::HibernationCheckFailed(_)) => {
                     debug_write("M10 NTFS hibernation check failed; refusing mount\n");
                 }
+                Err(ntfs::MountError::WalRecovery(_)) => {
+                    debug_write("M10 NTFS unsafe WAL journal; refusing mount\n");
+                }
                 Err(ntfs::MountError::Ntfs(_)) => {
                     debug_write("M10 NTFS mount failed validation\n");
                 }
@@ -9442,8 +9701,18 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64, _mode: u64) -> syscall::Sy
         };
         match ntfs::metadata(path_text) {
             Ok((_, is_dir)) => {
-                if flags & (syscall::O_WRITE | syscall::O_CREATE | syscall::O_TRUNC) != 0 {
+                if flags & (syscall::O_WRITE | syscall::O_CREATE | syscall::O_TRUNC) != 0
+                    && !ntfs::is_writable()
+                {
                     return syscall_error(syscall::EROFS);
+                }
+                if flags & syscall::O_TRUNC != 0 {
+                    if is_dir {
+                        return syscall_error(syscall::EISDIR);
+                    }
+                    if let Err(e) = ntfs::truncate_file(path_text, 0) {
+                        return syscall_error(ntfs_errno(e));
+                    }
                 }
                 if flags & syscall::O_DIR != 0 && !is_dir {
                     return syscall_error(syscall::ENOTDIR);
@@ -9475,7 +9744,37 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64, _mode: u64) -> syscall::Sy
             }
             Err(viva_uefi_ntfs::NtfsError::NotFound) => {
                 if flags & syscall::O_CREATE != 0 {
-                    return syscall_error(syscall::EROFS);
+                    if !ntfs::is_writable() {
+                        return syscall_error(syscall::EROFS);
+                    }
+                    if let Err(e) = ntfs::create_file(path_text) {
+                        return syscall_error(ntfs_errno(e));
+                    }
+                    lock_kernel();
+                    let slot = (0..MAX_OPEN_FILES).find(|&index| unsafe { !OPEN_FILES[index].used });
+                    let Some(slot) = slot else {
+                        unlock_kernel();
+                        return syscall_error(syscall::ENOMEM);
+                    };
+                    let mut stored_path = [0; 64];
+                    let n = core::cmp::min(resolved_len, stored_path.len());
+                    stored_path[..n].copy_from_slice(&resolved[..n]);
+                    unsafe {
+                        OPEN_FILES[slot] = OpenFile {
+                            used: true,
+                            fs_index: MAX_FS_FILES,
+                            offset: 0,
+                            flags,
+                            is_ntfs: true,
+                            path: stored_path,
+                            path_len: n,
+                        };
+                    }
+                    unlock_kernel();
+                    return syscall::SyscallResult {
+                        value: make_handle(HANDLE_KIND_FILE, slot as u32),
+                        error: 0,
+                    };
                 }
                 return syscall_error(syscall::ENOENT);
             }
@@ -9592,11 +9891,15 @@ fn read_ntfs_file(path: &str, size: u64) -> Result<alloc::vec::Vec<u8>, u64> {
 
 fn reject_ntfs_mutation() -> Option<syscall::SyscallResult> {
     init_fs();
-    if ntfs::is_mounted() {
+    if ntfs::is_mounted() && !ntfs::is_writable() {
         Some(syscall_error(syscall::EROFS))
     } else {
         None
     }
+}
+
+fn ntfs_path_arg<'a>(resolved: &'a [u8; 128], len: usize) -> Option<&'a str> {
+    core::str::from_utf8(&resolved[..len]).ok()
 }
 
 fn file_handle_slot(handle: u64) -> Option<usize> {
@@ -9698,7 +10001,21 @@ fn sys_file_write(handle: u64, buffer: u64, length: u64) -> syscall::SyscallResu
     }
     if of.is_ntfs {
         unlock_kernel();
-        return syscall_error(syscall::EROFS);
+        if !ntfs::is_writable() {
+            return syscall_error(syscall::EROFS);
+        }
+        let Ok(path) = core::str::from_utf8(&of.path[..of.path_len as usize]) else {
+            return syscall_error(syscall::EINVAL);
+        };
+        let data = unsafe { core::slice::from_raw_parts(buffer as *const u8, len) };
+        let written = match ntfs::write_at(path, of.offset as u64, data) {
+            Ok(n) => n,
+            Err(e) => return syscall_error(ntfs_errno(e)),
+        };
+        lock_kernel();
+        unsafe { OPEN_FILES[slot].offset = of.offset + written; }
+        unlock_kernel();
+        return syscall::SyscallResult { value: written as u64, error: 0 };
     }
     let fs_idx = of.fs_index;
     let is_dir = unsafe { FS_FILES[fs_idx].is_dir };

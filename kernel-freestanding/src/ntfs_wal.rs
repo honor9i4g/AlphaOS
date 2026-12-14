@@ -111,6 +111,12 @@ pub fn format<W: WalDevice>(wal: &mut W) -> Result<(), WalError> {
     Ok(())
 }
 
+/// A device is initialized when it has a valid WAL header. Recovery must run
+/// before any reformat, otherwise pending crash records are destroyed.
+pub fn is_initialized<W: WalDevice>(wal: &mut W) -> bool {
+    read_header(wal).is_ok()
+}
+
 fn read_header<W: WalDevice>(wal: &mut W) -> Result<(u64, u64), WalError> {
     let mut header = [0u8; SECTOR_SIZE];
     if !wal.read_sector(0, &mut header) {

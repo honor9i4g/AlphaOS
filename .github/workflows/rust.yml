@@ -47,6 +47,13 @@ jobs:
           rustc --edition=2024 --test kernel-freestanding/tests/elf_validation.rs -o target/elf-validation
           ./target/elf-validation
 
+      - name: Test NTFS host validation
+        run: |
+          for t in partition_validation ntfs_safety ntfs_wal_validation ntfs_journal ntfs_image_validation; do
+            rustc --edition=2024 --test kernel-freestanding/tests/$t.rs -o target/$t
+            ./target/$t
+          done
+
       - name: Test syscall ABI
         working-directory: kernel-freestanding/syscall-abi
         run: cargo test --target x86_64-unknown-linux-gnu

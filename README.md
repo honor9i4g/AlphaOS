@@ -119,8 +119,8 @@ context and returns to its round-robin run loop. Resumption restores the
 registers and returns to the interrupted user instruction. Timer interrupts
 with no competing runnable process, and interrupts taken in kernel mode, return
 normally without switching tasks. FPU/SIMD state and SMP scheduling are not
-part of M4; M11 adds user-process FPU/SIMD state below, while SMP scheduling
-remains unimplemented.
+part of M4; M11 adds user-process and kernel-thread FPU/SIMD state below,
+while SMP scheduling remains unimplemented.
 
 The QEMU boot self-test runs two user tasks that spin without yielding, verify
 their register state after timer-driven switches, and exit. It reports
@@ -215,8 +215,9 @@ selected metadata, directory, file-read, and ELF-loading paths. When NTFS is
 mounted, normal file and executable lookups use NTFS and missing paths do not
 fall through to `FS_FILES`; embedded boot-test programs remain kernel-resident.
 NTFS ELF files are read in chunks with fallible allocation, but are still
-limited by the fixed 8 MiB kernel heap; the volume bitmap also retains its
-current size cap. Relative opens and `stat` paths are resolved against the
+limited by the fixed 8 MiB kernel heap; the explicit 2 MiB bitmap cap was
+removed, but `$Bitmap` is still materialized eagerly by the NTFS crate, so
+large volumes remain a scalability risk. Relative opens and `stat` paths are resolved against the
 current directory, and `FileReadAll` streams through a bounded 4 KiB buffer.
 The QEMU read-only test checks this no-fallback behavior, NTFS root-directory
 `fstat` and directory count, reads `/test_read.txt` when the test fixture
@@ -231,23 +232,49 @@ starts with `hibr` or `HIBR`. The signature/length rules have host-side unit
 tests; a failed check also refuses mounting. These checks have not yet been
 verified against a Windows-hibernated volume.
 
-These are preliminary Linux-tool-formatted image tests, not validation against
-a Windows-formatted NTFS volume. Host-side journal tests now cover client
-record headers and single-record, USA-protected 4 KiB `RCRD` pages. This codec
-does not append to `$LogFile`, update restart/transaction state, or implement
-replay and undo. NTFS writes and journal recovery are therefore not
-implemented, so the kernel deliberately refuses modifications and skips its
-persistent-write self-test when NTFS is mounted. Hibernation and dirty-volume
-refusal still need validation on Windows-created test images. The fixed 8 MiB
-heap and bitmap cap limit supported volume sizes, and some filesystem-space
-queries are unsupported. AHCI and NVMe are also unsupported. M10 is
-incomplete: do not use this kernel for daily storage or modify valuable NTFS
-disks.
+Mutations are now WAL-backed and enabled only after a clean mount and
+successful recovery. With the volume mounted the kernel supports create,
+write, append, rename, truncate, delete, mkdir and rmdir; these are routed to
+NTFS (never RAMFS). A sector-level write-ahead log records before/after images
+and flushes before each home write. Mount recovery was fixed so an initialized
+log is replayed/rolled back **before** any reformat; malformed, truncated or
+unsupported logs refuse the mount with no writes. ATA and AHCI flush barriers
+are implemented.
+
+Verified in QEMU on a disposable `ntfs-3g` image (two consecutive boots on the
+same image):
+
+```
+M10 NTFS create/write/append/rename/truncate/delete: PASS
+M10 NTFS hibernated volume refusal: PASS
+M10 NTFS reboot persistence: PASS           (boot 2)
+```
+
+The hibernation fixture is created through the kernel write path
+(`/hiberfil.sys` with a `HIBR` header) and the mount is then required to refuse
+it. Host-side crash-consistency tests (`ntfs_wal_validation.rs`) pass at every
+simulated crash point.
+
+A genuine Windows-created VHD (`tools/m10_windows_fixture.ps1`, `chkdsk` clean)
+was booted in QEMU: mount, WAL-backed writes, hibernation refusal and two-boot
+persistence all pass. A Windows volume with a real `fsutil dirty set` bit
+(`tools/m10_dirty_fixture.ps1`) is refused (`flags=385`). Windows sets a benign
+`0x0080` bit even on a clean formatted volume; only that bit is allowed, while
+dirty/log-resize/upgrade/USN/chkdsk flags are still refused. The NTFS host tests
+are now part of CI.
+
+Still outstanding: a genuinely Windows-hibernated volume (the fixture uses a
+crafted `HIBR` header), bounded/lazy `$Bitmap` access and a heap that scales
+past 8 MiB, NVMe support (AHCI is partially implemented), bad-sector relocation,
+and full `$LogFile` append/replay/undo (the WAL is the chosen crash-consistency
+backend instead). `chkdsk`, space/count queries and unsupported metadata
+operations return explicit errors rather than RAMFS-derived values.
+**M10 is still incomplete:** do not use this kernel for daily storage or modify
+valuable NTFS disks.
 
 The current ATA PIO driver expects legacy IDE ports; use QEMU's `pc` machine
-model (`-machine pc`) for primary-channel disk testing. The read-only NTFS
-tests above do not establish Windows-volume interoperability or safe write
-support.
+model (`-machine pc`) for primary-channel disk testing. Use one QEMU VM as the
+only OS runtime with `-serial stdio`; WSL is only the host build/test bench.
 
 Run the host-side partition validation tests from the repository root:
 
@@ -258,15 +285,22 @@ rustc --edition=2024 --test .\kernel-freestanding\tests\ntfs_safety.rs -o .\kern
 .\kernel-freestanding\target\ntfs-safety.exe
 ```
 
-## M11 user-process FPU/SIMD state (partial)
+## M11 CPU state and SMP (partial)
 
 The kernel initializes x87/SSE support and keeps an aligned FXSAVE state image
 per user process. State is saved and restored across system calls, user
 exceptions, and timer preemption; newly started processes receive the default
 x87/MXCSR state. A QEMU boot test checks separate x87 and XMM0 values while
 two user processes are timer-preempted and reports
-`M11 FPU/SIMD state: PASS` when both values survive. Kernel-thread FPU/SIMD
-state and SMP scheduling are not implemented, so M11 is not complete.
+`M11 FPU/SIMD state: PASS` when both values survive.
+
+Kernel threads now also have their own aligned FXSAVE state, initialized from
+the default x87/MXCSR state and saved/restored on every kernel-thread context
+switch (including scheduler-to-thread and thread-to-scheduler paths). A QEMU
+boot test runs two kernel threads with distinct x87 and XMM0 values, forces
+switches between them, and reports `M11 kernel-thread FPU/SIMD: PASS` only when
+each thread recovers its own values. SMP scheduling is still not implemented,
+so M11 is not complete.
 
 Run the focused ELF validation tests from the repository root:
 

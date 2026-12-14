@@ -87,6 +87,16 @@ pub fn count() -> usize { COMMANDS.len() }
 fn ok(s: &str) -> Result<String, &'static str> { Ok(String::from(s)) }
 fn args<'a>(parts: &'a [&'a str]) -> &'a [&'a str] { &parts[1..] }
 
+fn ntfs_ready() -> Result<(), &'static str> {
+    if !crate::ntfs::is_mounted() { return Err("no NTFS volume mounted"); }
+    if !crate::ntfs::is_writable() { return Err("EROFS on NTFS"); }
+    Ok(())
+}
+fn path_arg<'a>(a: &'a [&str]) -> Result<&'a str, &'static str> {
+    a.first().copied().ok_or("missing path")
+}
+fn ntfs_err(_: viva_uefi_ntfs::NtfsError) -> &'static str { "NTFS operation failed" }
+
 pub fn dispatch(line: &str) -> Result<String, &'static str> {
     let trimmed = line.trim();
     if trimmed.is_empty() { return ok(""); }
@@ -119,17 +129,90 @@ fn cmd_echo(a: &[&str]) -> Result<String, &'static str> { Ok(args(a).join(" ")) 
 fn cmd_clear(_: &[&str]) -> Result<String, &'static str> { ok("") }
 fn cmd_pwd(_: &[&str]) -> Result<String, &'static str> { ok("/") }
 fn cmd_cd(_: &[&str]) -> Result<String, &'static str> { ok("cwd unchanged") }
-fn cmd_ls(_: &[&str]) -> Result<String, &'static str> { ok("ls: use NTFS path API") }
-fn cmd_cat(_: &[&str]) -> Result<String, &'static str> { ok("cat: use read") }
-fn cmd_stat(_: &[&str]) -> Result<String, &'static str> { ok("stat: use stat syscall") }
-fn cmd_mkdir(_: &[&str]) -> Result<String, &'static str> { Err("EROFS on NTFS") }
-fn cmd_rmdir(_: &[&str]) -> Result<String, &'static str> { Err("EROFS on NTFS") }
-fn cmd_touch(_: &[&str]) -> Result<String, &'static str> { Err("EROFS on NTFS") }
-fn cmd_rm(_: &[&str]) -> Result<String, &'static str> { Err("EROFS on NTFS") }
-fn cmd_mv(_: &[&str]) -> Result<String, &'static str> { Err("EROFS on NTFS") }
-fn cmd_cp(_: &[&str]) -> Result<String, &'static str> { Err("EROFS on NTFS") }
-fn cmd_write(_: &[&str]) -> Result<String, &'static str> { Err("EROFS on NTFS") }
-fn cmd_append(_: &[&str]) -> Result<String, &'static str> { Err("EROFS on NTFS") }
+fn cmd_ls(a: &[&str]) -> Result<String, &'static str> {
+    if !crate::ntfs::is_mounted() { return Err("no NTFS volume mounted"); }
+    let path = a.first().copied().unwrap_or("/");
+    let entries = crate::ntfs::directory_page(path, 0, 64).map_err(ntfs_err)?;
+    let mut s = String::from("");
+    for (name, is_dir, size) in entries {
+        s.push_str(if is_dir { "[dir] " } else { "[file] " });
+        s.push_str(&name);
+        s.push_str("  ");
+        s.push_str(&alloc::format!("{}", size));
+        s.push('\n');
+    }
+    if s.is_empty() { s.push_str("(empty)\n"); }
+    Ok(s)
+}
+fn cmd_cat(a: &[&str]) -> Result<String, &'static str> {
+    if !crate::ntfs::is_mounted() { return Err("no NTFS volume mounted"); }
+    let path = path_arg(a)?;
+    let (size, is_dir) = crate::ntfs::metadata(path).map_err(ntfs_err)?;
+    if is_dir { return Err("path is a directory"); }
+    if size > 4096 { return Err("file too large for cat (4 KiB cap)"); }
+    let mut buf = alloc::vec![0u8; size as usize];
+    let (n, _) = crate::ntfs::read_at(path, 0, &mut buf).map_err(ntfs_err)?;
+    Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
+}
+fn cmd_stat(a: &[&str]) -> Result<String, &'static str> {
+    if !crate::ntfs::is_mounted() { return Err("no NTFS volume mounted"); }
+    let path = path_arg(a)?;
+    let (size, is_dir) = crate::ntfs::metadata(path).map_err(ntfs_err)?;
+    Ok(alloc::format!("{}  size={}  type={}", path, size, if is_dir { "directory" } else { "file" }))
+}
+fn cmd_mkdir(a: &[&str]) -> Result<String, &'static str> {
+    ntfs_ready()?;
+    crate::ntfs::create_dir(path_arg(a)?).map_err(ntfs_err)?;
+    ok("directory created")
+}
+fn cmd_rmdir(a: &[&str]) -> Result<String, &'static str> {
+    ntfs_ready()?;
+    crate::ntfs::remove_dir(path_arg(a)?).map_err(ntfs_err)?;
+    ok("directory removed")
+}
+fn cmd_touch(a: &[&str]) -> Result<String, &'static str> {
+    ntfs_ready()?;
+    crate::ntfs::create_file(path_arg(a)?).map_err(ntfs_err)?;
+    ok("file created")
+}
+fn cmd_rm(a: &[&str]) -> Result<String, &'static str> {
+    ntfs_ready()?;
+    crate::ntfs::delete_file(path_arg(a)?).map_err(ntfs_err)?;
+    ok("file removed")
+}
+fn cmd_mv(a: &[&str]) -> Result<String, &'static str> {
+    ntfs_ready()?;
+    if a.len() < 2 { return Err("usage: mv <old> <new>"); }
+    crate::ntfs::rename_file(a[0], a[1]).map_err(ntfs_err)?;
+    ok("file renamed")
+}
+fn cmd_cp(a: &[&str]) -> Result<String, &'static str> {
+    ntfs_ready()?;
+    if a.len() < 2 { return Err("usage: cp <src> <dst>"); }
+    let (size, is_dir) = crate::ntfs::metadata(a[0]).map_err(ntfs_err)?;
+    if is_dir { return Err("source is a directory"); }
+    if size > 1024 * 1024 { return Err("source too large (1 MiB cap)"); }
+    let mut data = alloc::vec![0u8; size as usize];
+    let (read, _) = crate::ntfs::read_at(a[0], 0, &mut data).map_err(ntfs_err)?;
+    crate::ntfs::write_at(a[1], 0, &data[..read]).map_err(ntfs_err)?;
+    ok("file copied")
+}
+fn cmd_write(a: &[&str]) -> Result<String, &'static str> {
+    ntfs_ready()?;
+    if a.len() < 2 { return Err("usage: write <path> <text>"); }
+    let text = a[1..].join(" ");
+    let n = crate::ntfs::write_at(a[0], 0, text.as_bytes()).map_err(ntfs_err)?;
+    ok(&alloc::format!("wrote {} bytes", n))
+}
+fn cmd_append(a: &[&str]) -> Result<String, &'static str> {
+    ntfs_ready()?;
+    if a.len() < 2 { return Err("usage: append <path> <text>"); }
+    let (size, is_dir) = crate::ntfs::metadata(a[0]).map_err(ntfs_err)?;
+    if is_dir { return Err("target is a directory"); }
+    let text = a[1..].join(" ");
+    let n = crate::ntfs::write_at(a[0], size, text.as_bytes()).map_err(ntfs_err)?;
+    ok(&alloc::format!("appended {} bytes", n))
+}
 fn cmd_mount(_: &[&str]) -> Result<String, &'static str> { ok("mount: use boot-time mount") }
 fn cmd_umount(_: &[&str]) -> Result<String, &'static str> { ok("NTFS is root") }
 fn cmd_df(_: &[&str]) -> Result<String, &'static str> { Err("ENOTSUP") }

@@ -9,3 +9,5 @@ _gen200.py
 
 target/
 test_ntfs.img
+m10_*.vhd
+m10_chkdsk.log

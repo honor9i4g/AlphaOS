@@ -18,10 +18,33 @@ const SECTOR_SIZE: usize = 512;
 const MAX_CLUSTER_SIZE: usize = 64 * 1024;
 const MAX_METADATA_RECORD_SIZE: usize = 64 * 1024;
 
-// WAL region: the last 8 MiB of test_ntfs.img, outside the NTFS volume.
-// NTFS volume = sectors [0, 204800); WAL = sectors [204800, 221184).
-const WAL_START_LBA: u64 = 204800;
+// WAL region lives in unallocated space immediately after the NTFS volume.
+// The location is derived from the discovered partition at mount time; a
+// Windows partition typically starts at LBA 2048, so a fixed LBA would overlap
+// the volume and corrupt it.
 const WAL_SECTOR_COUNT: u64 = 16 * 1024;
+static WAL_START_LBA: AtomicU64 = AtomicU64::new(0);
+
+fn configure_wal_region(partition: &crate::partition::Partition) -> Result<(), MountError> {
+    let volume_end = partition.start_lba.checked_add(partition.sector_count)
+        .ok_or(MountError::Ntfs(NtfsError::IoError))?;
+    let disk_sectors = crate::storage::total_disk_sectors();
+    if disk_sectors == 0 {
+        return Err(MountError::Ntfs(NtfsError::IoError));
+    }
+    let remaining = disk_sectors.saturating_sub(volume_end);
+    if remaining < WAL_SECTOR_COUNT {
+        crate::debug_write("M10 WAL: insufficient unallocated tail space\n");
+        return Err(MountError::Ntfs(NtfsError::IoError));
+    }
+    crate::debug_write("M10 WAL region: start=");
+    crate::debug_write_decimal(volume_end);
+    crate::debug_write(" disk_sectors=");
+    crate::debug_write_decimal(disk_sectors);
+    crate::debug_write("\n");
+    WAL_START_LBA.store(volume_end, Ordering::Release);
+    Ok(())
+}
 
 /// Raw disk-backed WAL device using the region beyond the NTFS volume.
 struct WalDiskDevice;
@@ -29,17 +52,22 @@ impl wal::WalDevice for WalDiskDevice {
     fn total_sectors(&self) -> u64 { WAL_SECTOR_COUNT }
     fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> bool {
         if lba >= WAL_SECTOR_COUNT { return false; }
-        crate::storage::read_sector(WAL_START_LBA + lba, buf)
+        crate::storage::read_sector(WAL_START_LBA.load(Ordering::Acquire) + lba, buf)
     }
     fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> bool {
         if lba >= WAL_SECTOR_COUNT { return false; }
-        crate::storage::write_sector(WAL_START_LBA + lba, buf)
+        crate::storage::write_sector(WAL_START_LBA.load(Ordering::Acquire) + lba, buf)
     }
-    fn flush(&mut self) -> bool { true }
+    fn flush(&mut self) -> bool { crate::storage::flush_cache() }
 }
 
 /// Current WAL transaction id (0 = none). Set by wal_begin, cleared by commit.
 static WAL_TXN: AtomicU64 = AtomicU64::new(0);
+/// True only after a clean mount with WAL recovery completed. All mutation
+/// syscalls/CLI commands must consult this before touching the volume.
+static NTFS_WRITABLE: AtomicBool = AtomicBool::new(false);
+
+pub fn is_writable() -> bool { NTFS_WRITABLE.load(Ordering::Acquire) }
 
 fn wal_device() -> WalDiskDevice { WalDiskDevice }
 
@@ -47,9 +75,14 @@ fn wal_device() -> WalDiskDevice { WalDiskDevice }
 /// Called once at mount time, before any mutations are allowed.
 fn wal_initialize_and_recover(home: &mut AtaPartitionDevice) -> Result<(), MountError> {
     let mut log = wal_device();
-    // Try to read a valid header; if absent/malformed, format a fresh WAL.
-    if wal::format(&mut log).is_err() {
-        return Err(MountError::Ntfs(NtfsError::IoError));
+    // Only format a device with no usable WAL header. Formatting an initialized
+    // log destroys pending crash records, so recovery must run first.
+    if !wal::is_initialized(&mut log) {
+        crate::debug_write("M10 WAL: no valid header, formatting fresh log\n");
+        if let Err(e) = wal::format(&mut log) {
+            crate::debug_write("M10 WAL: fresh format failed\n");
+            return Err(MountError::WalRecovery(e));
+        }
     }
     match wal::recover(home, &mut log) {
         Ok(report) => {
@@ -64,8 +97,12 @@ fn wal_initialize_and_recover(home: &mut AtaPartitionDevice) -> Result<(), Mount
             crate::debug_write("\n");
             Ok(())
         }
-        Err(wal::WalError::Io) => Err(MountError::Ntfs(NtfsError::IoError)),
-        Err(_) => Ok(()), // fresh/empty WAL has no records
+        // Fail closed: a malformed/truncated/unsupported journal must never
+        // be followed by mutations to the home volume.
+        Err(e) => {
+            crate::debug_write("M10 WAL recovery refused: unsafe journal state\n");
+            Err(MountError::WalRecovery(e))
+        }
     }
 }
 
@@ -141,7 +178,7 @@ impl BlockDevice for AtaPartitionDevice {
 
 
     fn flush(&mut self) -> viva_uefi_ntfs::Result<()> {
-        Ok(())
+        if crate::storage::flush_cache() { Ok(()) } else { Err(NtfsError::IoError) }
     }
 }
 
@@ -161,7 +198,7 @@ impl wal::WalDevice for AtaPartitionDevice {
         };
         crate::storage::write_sector(disk_lba, buf)
     }
-    fn flush(&mut self) -> bool { true }
+    fn flush(&mut self) -> bool { crate::storage::flush_cache() }
 }
 
 /// Journaled sector write: log before/after to WAL, flush, then write home.
@@ -220,11 +257,13 @@ pub enum MountError {
     UnsafeVolumeFlags,
     HibernatedVolume,
     HibernationCheckFailed(NtfsError),
+    WalRecovery(wal::WalError),
     Ntfs(NtfsError),
 }
 
 
 pub fn mount_read_only() -> Result<(), MountError> {
+    NTFS_WRITABLE.store(false, Ordering::Release);
     crate::debug_write("M10 NTFS: mount_read_only ENTER\n");
 
     let partition = crate::storage::find_ntfs_partition()
@@ -238,6 +277,8 @@ pub fn mount_read_only() -> Result<(), MountError> {
         })?;
 
     crate::debug_write("M10 NTFS: partition found\n");
+
+    configure_wal_region(&partition)?;
 
     let mut device = AtaPartitionDevice { partition };
 
@@ -340,8 +381,15 @@ pub fn mount_read_only() -> Result<(), MountError> {
 
     crate::debug_write("M10 NTFS: VolumeInformation::parse OK\n");
 
-    if volume_info.flags != 0 {
-        crate::debug_write("M10 NTFS: UnsafeVolumeFlags detected (flags != 0)\n");
+    // Windows sets 0x0080 on a freshly formatted, chkdsk-clean volume; it is
+    // not one of the documented unsafe flags. All other bits (dirty, resize
+    // log, upgrade, USN deletion, object-id repair, chkdsk-modified) still
+    // refuse the mount.
+    const ALLOWED_FLAGS: u16 = 0x0080;
+    if volume_info.flags & !ALLOWED_FLAGS != 0 {
+        crate::debug_write("M10 NTFS: UnsafeVolumeFlags detected (flags=");
+        crate::debug_write_decimal(volume_info.flags as u64);
+        crate::debug_write(")\n");
         return Err(MountError::UnsafeVolumeFlags);
     }
 
@@ -427,6 +475,8 @@ pub fn mount_read_write() -> Result<(), MountError> {
         crate::debug_write(&msg);
     }
 
+    NTFS_WRITABLE.store(true, Ordering::Release);
+    crate::debug_write("M10 NTFS: WAL-backed writes enabled\n");
 
     Ok(())
 }
@@ -628,12 +678,39 @@ pub fn create_file(path: &str) -> viva_uefi_ntfs::Result<()> {
 pub fn delete_file(path: &str) -> viva_uefi_ntfs::Result<()> {
     let txn = wal_begin().map_err(|_| NtfsError::IoError)?;
     WAL_TXN.store(txn, Ordering::Release);
+    let result = with_volume(|volume| volume.remove_file(path));
+    WAL_TXN.store(0, Ordering::Release);
+    if result.is_ok() {
+        wal_commit(txn).map_err(|_| NtfsError::IoError)?;
+    }
+    result
+}
+
+
+/// Rename a file from old_path to new_path (journaled).
+/// Uses the backend rename so the $FILE_NAME attribute and both directory
+/// indexes are updated (the old code created an empty file and lost data).
+pub fn rename_file(old_path: &str, new_path: &str) -> viva_uefi_ntfs::Result<()> {
+    let txn = wal_begin().map_err(|_| NtfsError::IoError)?;
+    WAL_TXN.store(txn, Ordering::Release);
+    let result = with_volume(|volume| volume.rename(old_path, new_path));
+    WAL_TXN.store(0, Ordering::Release);
+    if result.is_ok() {
+        wal_commit(txn).map_err(|_| NtfsError::IoError)?;
+    }
+    result
+}
+
+
+/// Truncate a file to `size` bytes (journaled).
+pub fn truncate_file(path: &str, size: u64) -> viva_uefi_ntfs::Result<()> {
+    let txn = wal_begin().map_err(|_| NtfsError::IoError)?;
+    WAL_TXN.store(txn, Ordering::Release);
     let result = with_volume(|volume| {
         let record = volume.lookup_path(path)?;
-        let record_num = record.record_number;
-        let mut rec = volume.read_mft_record(record_num)?;
-        rec.flags &= !viva_uefi_ntfs::mft::MFT_FLAG_IN_USE;
-        volume.write_mft_record(&rec)?;
+        let mut file = NtfsFile::new(volume, record);
+        file.truncate(size)?;
+        file.flush()?;
         Ok(())
     });
     WAL_TXN.store(0, Ordering::Release);
@@ -644,19 +721,27 @@ pub fn delete_file(path: &str) -> viva_uefi_ntfs::Result<()> {
 }
 
 
-/// Rename a file from old_path to new_path (journaled).
-pub fn rename_file(old_path: &str, new_path: &str) -> viva_uefi_ntfs::Result<()> {
+/// Create a directory (journaled).
+pub fn create_dir(path: &str) -> viva_uefi_ntfs::Result<()> {
     let txn = wal_begin().map_err(|_| NtfsError::IoError)?;
     WAL_TXN.store(txn, Ordering::Release);
     let result = with_volume(|volume| {
-        let record = volume.lookup_path(old_path)?;
-        let record_num = record.record_number;
-        let _new_file = volume.create_file(new_path)?;
-        let mut rec = volume.read_mft_record(record_num)?;
-        rec.flags &= !viva_uefi_ntfs::mft::MFT_FLAG_IN_USE;
-        volume.write_mft_record(&rec)?;
+        let _dir = volume.create_dir(path)?;
         Ok(())
     });
+    WAL_TXN.store(0, Ordering::Release);
+    if result.is_ok() {
+        wal_commit(txn).map_err(|_| NtfsError::IoError)?;
+    }
+    result
+}
+
+
+/// Remove a directory (journaled).
+pub fn remove_dir(path: &str) -> viva_uefi_ntfs::Result<()> {
+    let txn = wal_begin().map_err(|_| NtfsError::IoError)?;
+    WAL_TXN.store(txn, Ordering::Release);
+    let result = with_volume(|volume| volume.remove_dir(path));
     WAL_TXN.store(0, Ordering::Release);
     if result.is_ok() {
         wal_commit(txn).map_err(|_| NtfsError::IoError)?;
