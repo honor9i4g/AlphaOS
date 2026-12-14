@@ -274,11 +274,16 @@ undo runs in reverse LSN order, and checkpoint writes a clean RSTR page. A
 block-level bad-sector remapper (`bad_sectors.rs`) retires failed sectors to a
 reserved spare pool and transparently redirects later reads; it has host tests.
 
-Still outstanding: a genuinely Windows-hibernated volume (the fixture uses a
-crafted `HIBR` header; Windows keeps `C:\hiberfil.sys` locked even through a
-VSS snapshot, so a genuine copy could not be obtained on this host). The NVMe
-driver detects and enables the controller under QEMU but I/O queue creation is
-currently rejected with "Invalid Queue Size", so NVMe is not yet usable. `chkdsk`, space/count queries and unsupported metadata
+Hibernation detection is verified with four minimal `hiberfil.sys` fixtures
+built with the `hiberfil.new` → rename workflow from rust-fs-ntfs PR #496
+(`tools/m10_hiberfil_fixtures.ps1`): lowercase `hibr`, uppercase `HIBR`, a file
+shorter than the 4 KiB header, and a 4 KiB zero header. QEMU results:
+`hibr`/`HIBR`/`short` are refused, `zeros` mounts clean. A full-content XPress
+hiberfil image is not required for header detection.
+
+Still outstanding: the NVMe driver detects and enables the controller under
+QEMU but I/O queue creation is currently rejected with "Invalid Queue Size", so
+NVMe is not yet usable. `chkdsk`, space/count queries and unsupported metadata
 operations return explicit errors rather than RAMFS-derived values.
 **M10 is still incomplete:** do not use this kernel for daily storage or modify
 valuable NTFS disks.
