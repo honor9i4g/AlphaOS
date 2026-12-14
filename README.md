@@ -263,11 +263,16 @@ persistence all pass. A Windows volume with a real `fsutil dirty set` bit
 dirty/log-resize/upgrade/USN/chkdsk flags are still refused. The NTFS host tests
 are now part of CI.
 
+The heap is now reserved from the Limine memory map as one contiguous 64 MiB
+region (the 8 MiB BSS array is only a fallback). `$Bitmap` is still materialized
+eagerly by the NTFS crate, but mount now bounds its size against half the real
+heap and refuses oversized volumes with `VolumeTooLarge` rather than aborting.
+
 Still outstanding: a genuinely Windows-hibernated volume (the fixture uses a
-crafted `HIBR` header), bounded/lazy `$Bitmap` access and a heap that scales
-past 8 MiB, NVMe support (AHCI is partially implemented), bad-sector relocation,
-and full `$LogFile` append/replay/undo (the WAL is the chosen crash-consistency
-backend instead). `chkdsk`, space/count queries and unsupported metadata
+crafted `HIBR` header; Windows keeps `C:\hiberfil.sys` locked even through a VSS
+snapshot, so a genuine copy could not be obtained on this host), NVMe support
+(AHCI is partially implemented), bad-sector relocation, and full `$LogFile`
+append/replay/undo (the WAL is the chosen crash-consistency backend instead). `chkdsk`, space/count queries and unsupported metadata
 operations return explicit errors rather than RAMFS-derived values.
 **M10 is still incomplete:** do not use this kernel for daily storage or modify
 valuable NTFS disks.

@@ -63,12 +63,15 @@ const USER_STACK_TOP: u64 = USER_STACK_BASE + 4 * PAGE_SIZE;
 const USER_ADDRESS_LIMIT: u64 = 0x0000_8000_0000_0000;
 const USER_INPUT_TARGET: u64 = 1;
 const USER_FAULT_EXIT_STATUS_BASE: u64 = 0x100;
-const KERNEL_HEAP_SIZE: usize = 8 * 1024 * 1024;
+pub(crate) const KERNEL_HEAP_SIZE: usize = 8 * 1024 * 1024;
+pub(crate) const KERNEL_HEAP_DYNAMIC_SIZE: u64 = 64 * 1024 * 1024;
 
 #[repr(C, align(4096))]
 struct KernelHeap([u8; KERNEL_HEAP_SIZE]);
 
 static mut KERNEL_HEAP: KernelHeap = KernelHeap([0; KERNEL_HEAP_SIZE]);
+/// Physical address of a dynamically reserved contiguous heap region, if any.
+pub(crate) static mut KERNEL_HEAP_PHYS: u64 = 0;
 
 #[global_allocator]
 static KERNEL_ALLOCATOR: LockedHeap = LockedHeap::empty();
@@ -3201,13 +3204,22 @@ fn channel(value: u8, size: u8, shift: u8) -> u32 {
 }
 
 fn initialize_kernel_heap() -> bool {
-    let heap_start = unsafe { core::ptr::addr_of_mut!(KERNEL_HEAP.0).cast::<u8>() };
     unsafe {
+        let phys = KERNEL_HEAP_PHYS;
+        if phys != 0 {
+            if let Some(virt) = phys_to_virt(phys) {
+                KERNEL_ALLOCATOR
+                    .lock()
+                    .init(virt as *mut u8, KERNEL_HEAP_DYNAMIC_SIZE as usize);
+                return true;
+            }
+        }
+        let heap_start = core::ptr::addr_of_mut!(KERNEL_HEAP.0).cast::<u8>();
         KERNEL_ALLOCATOR
             .lock()
             .init(heap_start, KERNEL_HEAP_SIZE);
+        true
     }
-    true
 }
 
 fn initialize_page_allocator() -> bool {
@@ -3221,6 +3233,7 @@ fn initialize_page_allocator() -> bool {
     let hhdm_offset = hhdm.offset();
     let mut free_head = 0;
     let mut page_count = 0u64;
+    let mut reserved_heap = 0u64;
 
     for region in memory_map.entries() {
         if region.entry_type != EntryType::USABLE {
@@ -3234,7 +3247,22 @@ fn initialize_page_allocator() -> bool {
         };
         let mut physical = (region_start & !(PAGE_SIZE - 1)).max(0x10_0000);
         let region_end = region_end & !(PAGE_SIZE - 1);
+        // Reserve 64 MiB from the top of the first usable region large enough,
+        // as a contiguous heap. Those pages are not offered to the page allocator.
+        if reserved_heap == 0 && region_end.saturating_sub(physical) >= KERNEL_HEAP_DYNAMIC_SIZE {
+            reserved_heap = (region_end - KERNEL_HEAP_DYNAMIC_SIZE) & !(PAGE_SIZE - 1);
+        }
         while physical < region_end {
+            if reserved_heap != 0
+                && physical >= reserved_heap
+                && physical < reserved_heap + KERNEL_HEAP_DYNAMIC_SIZE
+            {
+                physical = match physical.checked_add(PAGE_SIZE) {
+                    Some(next) => next,
+                    None => return false,
+                };
+                continue;
+            }
             let Some(virtual_address) = physical.checked_add(hhdm_offset) else {
                 return false;
             };
@@ -3259,6 +3287,7 @@ fn initialize_page_allocator() -> bool {
 
     unsafe {
         core::ptr::addr_of_mut!(HHDM_OFFSET).write_volatile(hhdm_offset);
+        core::ptr::addr_of_mut!(KERNEL_HEAP_PHYS).write_volatile(reserved_heap);
     }
     PAGE_FREE_HEAD.store(free_head, Ordering::Relaxed);
     PAGE_TOTAL_COUNT.store(page_count, Ordering::Relaxed);

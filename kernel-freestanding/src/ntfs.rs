@@ -327,9 +327,21 @@ pub fn mount_read_only() -> Result<(), MountError> {
 
     crate::debug_write("M10 NTFS: boot_record validation OK\n");
 
+    // The NTFS crate materializes $Bitmap in one allocation at mount. Bound it
+    // against the real heap reservation (half the heap) so oversized volumes
+    // fail safely with VolumeTooLarge instead of aborting on allocation.
     let total_clusters =
         boot_record.total_sectors / u64::from(boot_record.sectors_per_cluster);
-    let _ = total_clusters;
+    let bitmap_bytes = total_clusters.checked_add(7).and_then(|v| v.checked_div(8));
+    let heap_budget = if unsafe { crate::KERNEL_HEAP_PHYS } != 0 {
+        crate::KERNEL_HEAP_DYNAMIC_SIZE / 2
+    } else {
+        crate::KERNEL_HEAP_SIZE as u64 / 2
+    };
+    if bitmap_bytes.map_or(true, |bytes| bytes > heap_budget) {
+        crate::debug_write("M10 NTFS volume exceeds bitmap budget; refusing\n");
+        return Err(MountError::VolumeTooLarge);
+    }
 
     // Recover any uncommitted/crashed mutations from the WAL before mounting.
     wal_initialize_and_recover(&mut device)?;
