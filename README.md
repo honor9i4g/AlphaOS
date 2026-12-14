@@ -1,4 +1,4 @@
-﻿# AlphaOS
+# AlphaOS
 
 AlphaOS is an experimental x86-64 operating-system project written in Rust.
 The repository keeps its original UEFI kernel and a separate freestanding
@@ -148,7 +148,7 @@ an interactive userspace launcher remain unfinished.
 ## M6 init process and userspace launcher (complete)
 
 RAMFS now provides a minimal `/sbin/init` ELF and a `/bin/hello` ELF. The
-kernel starts init as a ring-3 process after the M3–M5 boot self-tests. Init
+kernel starts init as a ring-3 process after the M3�M5 boot self-tests. Init
 uses the process `spawn` syscall to launch `/bin/hello`, waits for the child,
 checks its exit status, and exits. The child exercises the console-write
 syscall and exits successfully. QEMU reports `M6 init launcher: PASS` only
@@ -275,7 +275,7 @@ block-level bad-sector remapper (`bad_sectors.rs`) retires failed sectors to a
 reserved spare pool and transparently redirects later reads; it has host tests.
 
 Hibernation detection is verified with four minimal `hiberfil.sys` fixtures
-built with the `hiberfil.new` → rename workflow from rust-fs-ntfs PR #496
+built with the `hiberfil.new` ? rename workflow from rust-fs-ntfs PR #496
 (`tools/m10_hiberfil_fixtures.ps1`): lowercase `hibr`, uppercase `HIBR`, a file
 shorter than the 4 KiB header, and a 4 KiB zero header. QEMU results:
 `hibr`/`HIBR`/`short` are refused, `zeros` mounts clean. A full-content XPress
