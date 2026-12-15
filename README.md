@@ -336,8 +336,8 @@ the default x87/MXCSR state and saved/restored on every kernel-thread context
 switch (including scheduler-to-thread and thread-to-scheduler paths). A QEMU
 boot test runs two kernel threads with distinct x87 and XMM0 values, forces
 switches between them, and reports `M11 kernel-thread FPU/SIMD: PASS` only when
-each thread recovers its own values. SMP scheduling is still not implemented,
-so M11 is not complete.
+each thread recovers its own values. Cross-core scheduling uses a shared
+runnable queue with per-core GS-based identity and per-thread FPU state.
 
 Run the focused ELF validation tests from the repository root:
 
@@ -345,6 +345,29 @@ Run the focused ELF validation tests from the repository root:
 rustc --edition=2024 --test .\kernel-freestanding\tests\elf_validation.rs -o .\kernel-freestanding\target\elf-validation.exe
 .\kernel-freestanding\target\elf-validation.exe
 ```
+
+## M12 security hardening (complete)
+
+Threat model: an untrusted ring-3 process using the syscall ABI and ACC serial
+channel to read or write kernel memory, forge handles, escape path authority,
+corrupt allocator/page-table state, or exhaust resources.
+
+Implemented hardening:
+- Overflow-safe user range validation (`security::checked_range`) replaces raw
+  pointer arithmetic in the syscall buffer checks; out-of-range and wrapped
+  lengths return `EFAULT`/`EINVAL`.
+- Handle decoding validates kind and slot before table access
+  (`security::decode_handle`); close paths reject forged handles.
+- File handles carry an owner PID and are usable only by that process
+  (`security::owner_allows`); owner 0 remains shared/kernel-owned.
+- Path normalization rejects NUL bytes, traversal, empty components and
+  oversized paths, and resolves relative paths against the current directory.
+- Diagnostics remain constant strings; security results are reported through
+  the kernel/debug path rather than exposing user-controlled data.
+
+`tests/security_validation.rs` covers overflow, bounds, forged handles,
+ownership, traversal and length limits (7 tests). The kernel self-test reports
+`M12 security: PASS` in QEMU.
 
 ## UEFI shell/kernel features
 

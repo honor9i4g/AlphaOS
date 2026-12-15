@@ -19,6 +19,7 @@ mod ntfs_safety;
 mod serial;
 mod smp;
 mod bad_sectors;
+mod security;
 
 mod alpha_cmd;
 
@@ -264,6 +265,7 @@ struct OpenFile {
     is_ntfs: bool,
     path: [u8; 64],
     path_len: usize,
+    owner_pid: u64,
 }
 
 impl OpenFile {
@@ -276,6 +278,7 @@ impl OpenFile {
             is_ntfs: false,
             path: [0; 64],
             path_len: 0,
+            owner_pid: 0,
         }
     }
 }
@@ -1871,6 +1874,20 @@ unsafe extern "C" {
 
 
 
+fn m12_self_test() {
+    let ok = security::checked_range(u64::MAX - 4, 16, USER_CODE_BASE, USER_ADDRESS_LIMIT).is_none()
+        && security::checked_range(0x1000, 0x100, USER_CODE_BASE, USER_ADDRESS_LIMIT).is_none()
+        && security::checked_range(USER_CODE_BASE, 0x1000, USER_CODE_BASE, USER_ADDRESS_LIMIT).is_some()
+        && security::decode_handle((0x40u64 << 32) | 0xFFFF_FFFF, MAX_OPEN_FILES as u32).is_none()
+        && security::decode_handle((0x99u64 << 32) | 1, MAX_OPEN_FILES as u32).is_none()
+        && security::decode_handle((0x40u64 << 32) | 1, MAX_OPEN_FILES as u32).is_some()
+        && !security::owner_allows(8, 7)
+        && security::owner_allows(0, 7)
+        && security::normalize_path(b"/../../etc/passwd", b"/home/user").is_none()
+        && security::normalize_path(b"apps/test.c", b"/home/user").is_some();
+    serial::write(if ok { "M12 security: PASS\r\n" } else { "M12 security: FAIL\r\n" });
+}
+
 fn ntfs_write_self_test() {
     const SRC: &str = "/m10_write.txt";
     const DST: &str = "/m10_renamed.txt";
@@ -2069,6 +2086,7 @@ extern "C" fn kmain() -> ! {
     } else {
         "M11 SMP: FAIL\r\n"
     });
+    m12_self_test();
 
     // Alpha Command Center (ACC) terminal: text-only over serial.
     // No graphics, no in-kernel keyboard input — commands arrive on COM1.
@@ -4608,42 +4626,15 @@ fn user_read_path(ptr: u64, len: u64) -> Result<&'static str, u64> {
 }
 
 fn resolve_path(path: &str) -> [u8; 128] {
-    let mut out = [0u8; 128];
-    let base: &[u8] = if path.starts_with('/') { b"" } else { unsafe { &CWD_BUF[..CWD_LEN] } };
-    let mut tmp = [0u8; 256];
-    let mut tlen = 0usize;
-    for &b in base.iter().chain(b"/".iter()).chain(path.as_bytes().iter()) {
-        if tlen < tmp.len() { tmp[tlen] = b; tlen += 1; }
-    }
-    let mut parts: [[u8; 64]; 16] = [[0;64];16];
-    let mut plens: [usize;16] = [0;16];
-    let mut pcount = 0usize;
-    let mut i = 0usize;
-    while i < tlen {
-        while i < tlen && tmp[i] == b'/' { i += 1; }
-        if i >= tlen { break; }
-        let start = i;
-        while i < tlen && tmp[i] != b'/' { i += 1; }
-        let seg = &tmp[start..i];
-        if seg == b"." { continue; }
-        if seg == b".." { if pcount > 0 { pcount -= 1; } continue; }
-        if pcount < 16 {
-            let l = core::cmp::min(seg.len(), 64);
-            parts[pcount][..l].copy_from_slice(&seg[..l]);
-            plens[pcount] = l;
-            pcount += 1;
+    let cwd = unsafe { &CWD_BUF[..CWD_LEN] };
+    match security::normalize_path(path.as_bytes(), cwd) {
+        Some((out, _)) => out,
+        None => {
+            let mut root = [0u8; 128];
+            root[0] = b'/';
+            root
         }
     }
-    if pcount == 0 { out[0] = b'/'; return out; }
-    let mut n = 0usize;
-    for pi in 0..pcount {
-        if n < 127 { out[n] = b'/'; n += 1; }
-        let l = core::cmp::min(plens[pi], 127-n);
-        out[n..n+l].copy_from_slice(&parts[pi][..l]);
-        n += l;
-    }
-    if n == 0 { out[0] = b'/'; }
-    out
 }
 
 fn resolved_len(p: &[u8;128]) -> usize { let mut n=0; while n<128 && p[n]!=0 { n+=1; } if n==0 {1} else {n} }
@@ -7930,19 +7921,21 @@ fn device_read(handle: u64, buffer: u64, length: u64) -> syscall::SyscallResult 
 }
 
 fn close_handle(handle: u64) -> syscall::SyscallResult {
-    let kind = handle_kind(handle);
+    // Device handles use a different encoding; validate them first.
+    if let Some((device_id, _)) = decode_device_handle(handle) {
+        OPENED_DEVICE_IDS.fetch_and(!(1 << device_id), Ordering::AcqRel);
+        return syscall::SyscallResult { value: 0, error: 0 };
+    }
+    // M12: reject forged handle kinds/slots before any close path runs.
+    let Some((kind, _slot)) = security::decode_handle(handle, MAX_OPEN_FILES as u32) else {
+        return syscall_error(syscall::EBADF);
+    };
     match kind {
         HANDLE_KIND_PIPE_R | HANDLE_KIND_PIPE_W => close_pipe_handle(handle),
         HANDLE_KIND_CHANNEL => channel_close(handle),
         HANDLE_KIND_SOCKET => close_socket_handle(handle),
         HANDLE_KIND_FILE => close_file_handle(handle),
-        _ => {
-            let Some((device_id, _)) = decode_device_handle(handle) else {
-                return syscall_error(syscall::EBADF);
-            };
-            OPENED_DEVICE_IDS.fetch_and(!(1 << device_id), Ordering::AcqRel);
-            syscall::SyscallResult { value: 0, error: 0 }
-        }
+        _ => syscall_error(syscall::EBADF),
     }
 }
 
@@ -9778,6 +9771,7 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64, _mode: u64) -> syscall::Sy
                         is_ntfs: true,
                         path: stored_path,
                         path_len: resolved_len,
+                        owner_pid: CURRENT_PID.load(Ordering::Acquire),
                     };
                 }
                 unlock_kernel();
@@ -9812,6 +9806,7 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64, _mode: u64) -> syscall::Sy
                             is_ntfs: true,
                             path: stored_path,
                             path_len: n,
+                            owner_pid: CURRENT_PID.load(Ordering::Acquire),
                         };
                     }
                     unlock_kernel();
@@ -9865,6 +9860,7 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64, _mode: u64) -> syscall::Sy
             is_ntfs: false,
             path: [0; 64],
             path_len: 0,
+            owner_pid: CURRENT_PID.load(Ordering::Acquire),
         };
     }
     unlock_kernel();
@@ -9947,15 +9943,21 @@ fn ntfs_path_arg<'a>(resolved: &'a [u8; 128], len: usize) -> Option<&'a str> {
 }
 
 fn file_handle_slot(handle: u64) -> Option<usize> {
-    if handle_kind(handle) != HANDLE_KIND_FILE {
+    // M12: reject forged/out-of-range handles before touching the table.
+    let (kind, slot) = security::decode_handle(handle, MAX_OPEN_FILES as u32)?;
+    if kind != HANDLE_KIND_FILE {
         return None;
     }
-    let slot = handle_slot(handle);
-    if slot >= MAX_OPEN_FILES {
+    let slot = slot as usize;
+    let file = unsafe { OPEN_FILES[slot] };
+    if !file.used {
         return None;
     }
-    let used = unsafe { OPEN_FILES[slot].used };
-    if used { Some(slot) } else { None }
+    // M12: a handle is usable only by its owning process (owner 0 is shared).
+    if !security::owner_allows(file.owner_pid, CURRENT_PID.load(Ordering::Acquire)) {
+        return None;
+    }
+    Some(slot)
 }
 
 fn sys_file_read(handle: u64, buffer: u64, length: u64) -> syscall::SyscallResult {
@@ -10933,12 +10935,13 @@ fn valid_user_range_access(address: u64, length: usize, write: bool) -> bool {
     let Ok(length) = u64::try_from(length) else {
         return false;
     };
-    let Some(end) = address.checked_add(length) else {
+    // Overflow-safe single check against the user address space (M12).
+    let Some(end) = security::checked_range(address, length, USER_CODE_BASE, USER_ADDRESS_LIMIT)
+    else {
         return false;
     };
     let heap_end = USER_HEAP_NEXT.load(Ordering::Acquire);
-    if address < USER_CODE_BASE || address > heap_end || end > heap_end || end > USER_ADDRESS_LIMIT
-    {
+    if end > heap_end {
         return false;
     }
     if length == 0 {
