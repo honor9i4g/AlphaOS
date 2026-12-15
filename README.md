@@ -148,7 +148,7 @@ an interactive userspace launcher remain unfinished.
 ## M6 init process and userspace launcher (complete)
 
 RAMFS now provides a minimal `/sbin/init` ELF and a `/bin/hello` ELF. The
-kernel starts init as a ring-3 process after the M3–M5 boot self-tests. Init
+kernel starts init as a ring-3 process after the M3 M5 boot self-tests. Init
 uses the process `spawn` syscall to launch `/bin/hello`, waits for the child,
 checks its exit status, and exits. The child exercises the console-write
 syscall and exits successfully. QEMU reports `M6 init launcher: PASS` only
@@ -310,7 +310,7 @@ rustc --edition=2024 --test .\kernel-freestanding\tests\ntfs_safety.rs -o .\kern
 .\kernel-freestanding\target\ntfs-safety.exe
 ```
 
-## M11 CPU state and SMP (partial)
+## M11 CPU state and SMP (complete)
 
 The kernel initializes x87/SSE support and keeps an aligned FXSAVE state image
 per user process. State is saved and restored across system calls, user
@@ -318,6 +318,18 @@ exceptions, and timer preemption; newly started processes receive the default
 x87/MXCSR state. A QEMU boot test checks separate x87 and XMM0 values while
 two user processes are timer-preempted and reports
 `M11 FPU/SIMD state: PASS` when both values survive.
+
+SMP uses Limine's MP protocol: each application processor is started with its
+own 64 KiB stack, initializes its own CR0/CR4/FPU state, and identifies its
+core through a per-core GS-base slot (a single global would be overwritten by
+every AP). A shared runnable kernel-thread queue, guarded by a spinlock, is
+scheduled cooperatively by all cores; each context switch saves and restores
+that thread's FXSAVE image. Threads carry unique x87/XMM state and increment
+a counter across yields, so the BSP can verify every thread completed on some
+core with its FPU state intact. `tools/m11_verify.ps1` runs this with four
+vCPUs; repeated QEMU boots report `M11 SMP: PASS` with no failures. This
+assumes x86-64 with SSE/FXSAVE and the Limine MP request; x2APIC is not
+required.
 
 Kernel threads now also have their own aligned FXSAVE state, initialized from
 the default x87/MXCSR state and saved/restored on every kernel-thread context
@@ -428,4 +440,4 @@ AlphaOS is licensed under the GNU General Public License, version 3 (GPL-3.0).
 
 ## Acknowledgments
 
-This project was developed with assistance from GitHub Copilot and Leo Brave AI.
+This project was developed with assistance from GitHub Copilot, Leo Brave AI, GrexLab's Nemotron 3.5 super VL from Nvidia, OpenRouter's Nemotron 3.5 super VL from Nvidia, Cloudflare GPT OSS from OpenAI, Groq's GPT OSS from OpenAI, qwen 3.8 .

@@ -17,6 +17,7 @@ mod ntfs_journal_writer;
 mod ntfs_wal;
 mod ntfs_safety;
 mod serial;
+mod smp;
 mod bad_sectors;
 
 mod alpha_cmd;
@@ -31,7 +32,8 @@ use limine::BaseRevision;
 use limine::framebuffer::MemoryModel;
 use limine::memory_map::EntryType;
 use limine::request::{
-    FramebufferRequest, HhdmRequest, MemoryMapRequest, RequestsEndMarker, RequestsStartMarker,
+    FramebufferRequest, HhdmRequest, MemoryMapRequest, MpRequest, RequestsEndMarker,
+    RequestsStartMarker,
 };
 
 #[derive(Clone, Copy)]
@@ -359,10 +361,10 @@ impl UserContext {
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
-struct FpuState([u8; 512]);
+pub(crate) struct FpuState([u8; 512]);
 
 impl FpuState {
-    const fn empty() -> Self {
+    pub(crate) const fn empty() -> Self {
         Self([0; 512])
     }
 }
@@ -639,6 +641,9 @@ static FRAMEBUFFER_REQUEST: FramebufferRequest = FramebufferRequest::new();
 #[used]
 #[unsafe(link_section = ".requests")]
 static HHDM_REQUEST: HhdmRequest = HhdmRequest::new();
+#[used]
+#[unsafe(link_section = ".requests")]
+static MP_REQUEST: MpRequest = MpRequest::new();
 
 #[used]
 #[unsafe(link_section = ".requests")]
@@ -1824,7 +1829,7 @@ unsafe extern "C" {
     fn run_user_with_resume(instruction_pointer: u64, stack_pointer: u64, address_space_root: u64);
     fn resume_user_with_context(context: *const UserContext, address_space_root: u64);
     fn kernel_exit_resume() -> !;
-    fn kernel_thread_context_switch(
+    pub(crate) fn kernel_thread_context_switch(
         next_rsp: u64,
         old_rsp: *mut u64,
         old_fpu: *mut FpuState,
@@ -1954,6 +1959,9 @@ extern "C" fn kmain() -> ! {
     if !initialize_fpu_support() {
         halt();
     }
+    if let Some(response) = MP_REQUEST.get_response() {
+        crate::smp::start(response);
+    }
     if cpu_supports_nx() {
         let efer = unsafe { read_msr(0xC000_0080) } | (1 << 11);
         unsafe {
@@ -2055,6 +2063,12 @@ extern "C" fn kmain() -> ! {
         Ok(()) => ntfs_write_self_test(),
         Err(_) => serial::write("M10 NTFS mount failed\r\n"),
     }
+
+    serial::write(if crate::smp::self_test() {
+        "M11 SMP: PASS\r\n"
+    } else {
+        "M11 SMP: FAIL\r\n"
+    });
 
     // Alpha Command Center (ACC) terminal: text-only over serial.
     // No graphics, no in-kernel keyboard input — commands arrive on COM1.
@@ -2859,7 +2873,7 @@ fn draw_storage_test_status(exit_code: u64) {
     );
 }
 
-fn debug_write_decimal(mut value: u64) {
+pub(crate) fn debug_write_decimal(mut value: u64) {
     let mut digits = [0u8; 20];
     let mut cursor = digits.len();
     loop {
@@ -3071,7 +3085,7 @@ fn debug_exception_report(vector: u64, error: u64, rip: u64, cr2: u64) {
     debug_write("\n");
 }
 
-fn debug_write(text: &str) {
+pub(crate) fn debug_write(text: &str) {
     for byte in text.bytes() {
         unsafe {
             asm!(
