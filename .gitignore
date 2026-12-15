@@ -13,3 +13,5 @@ m10_*.vhd
 m10_chkdsk.log
 _m13_tmp/
 m13_results.txt
+_update_stage/
+_update_tmp/

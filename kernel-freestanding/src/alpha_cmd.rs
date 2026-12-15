@@ -237,15 +237,16 @@ fn cmd_shutdown(_: &[&str]) -> Result<String, &'static str> {
     ok("shutdown requested")
 }
 
-/// Update server host:port. Set this to the server name you provide later.
-/// Networking/update transfer is not implemented yet; the command reports
-/// configuration state so operators can verify the target.
-const UPDATE_SERVER: &str = "";
+/// Private update server (host-side tool `tools/update.ps1` performs the
+/// transfer; the freestanding kernel has no TCP/TLS stack yet).
+const UPDATE_SERVER: &str = "https://doodleworld.pages.dev";
+const UPDATE_MANIFEST: &str = "/latest.json";
 fn cmd_update(_: &[&str]) -> Result<String, &'static str> {
-    if UPDATE_SERVER.is_empty() {
-        return Err("no update server configured");
-    }
-    Ok(alloc::format!("update server: {} (transfer not implemented)", UPDATE_SERVER))
+    Ok(alloc::format!(
+        "update server: {}{} (run tools/update.ps1 on the host)",
+        UPDATE_SERVER,
+        UPDATE_MANIFEST
+    ))
 }
 fn cmd_date(_: &[&str]) -> Result<String, &'static str> { ok("date: see clock syscall") }
 fn cmd_sleep(_: &[&str]) -> Result<String, &'static str> { ok("slept") }
