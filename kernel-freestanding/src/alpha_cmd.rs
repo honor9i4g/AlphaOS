@@ -6,6 +6,10 @@
 
 use alloc::string::String;
 
+/// ACC serial-console token. Change this before exposing QEMU serial to any
+/// network; the default is for local development only.
+pub const ACC_TOKEN: &str = "alphaos-dev";
+
 pub struct Command {
     pub name: &'static str,
     pub alias: &'static str,
@@ -46,6 +50,7 @@ pub static COMMANDS: &[Command] = &[
     Command { name: "exit", alias: "q", help: "exit shell", handler: cmd_exit },
     Command { name: "reboot", alias: "rb", help: "reboot machine", handler: cmd_reboot },
     Command { name: "shutdown", alias: "sd", help: "shutdown machine", handler: cmd_shutdown },
+    Command { name: "update", alias: "upd", help: "check configured update server", handler: cmd_update },
     Command { name: "date", alias: "d", help: "system time", handler: cmd_date },
     Command { name: "sleep", alias: "sl", help: "sleep ms", handler: cmd_sleep },
     Command { name: "env", alias: "ev", help: "environment info", handler: cmd_env },
@@ -223,8 +228,25 @@ fn cmd_exec(_: &[&str]) -> Result<String, &'static str> { ok("exec: use exec sys
 fn cmd_spawn(_: &[&str]) -> Result<String, &'static str> { ok("spawn: use spawn syscall") }
 fn cmd_wait(_: &[&str]) -> Result<String, &'static str> { ok("wait: use wait syscall") }
 fn cmd_exit(_: &[&str]) -> Result<String, &'static str> { ok("bye") }
-fn cmd_reboot(_: &[&str]) -> Result<String, &'static str> { ok("reboot: use syscall") }
-fn cmd_shutdown(_: &[&str]) -> Result<String, &'static str> { ok("shutdown: use syscall") }
+fn cmd_reboot(_: &[&str]) -> Result<String, &'static str> {
+    crate::reboot_system(0);
+    ok("reboot requested")
+}
+fn cmd_shutdown(_: &[&str]) -> Result<String, &'static str> {
+    crate::reboot_system(1);
+    ok("shutdown requested")
+}
+
+/// Update server host:port. Set this to the server name you provide later.
+/// Networking/update transfer is not implemented yet; the command reports
+/// configuration state so operators can verify the target.
+const UPDATE_SERVER: &str = "";
+fn cmd_update(_: &[&str]) -> Result<String, &'static str> {
+    if UPDATE_SERVER.is_empty() {
+        return Err("no update server configured");
+    }
+    Ok(alloc::format!("update server: {} (transfer not implemented)", UPDATE_SERVER))
+}
 fn cmd_date(_: &[&str]) -> Result<String, &'static str> { ok("date: see clock syscall") }
 fn cmd_sleep(_: &[&str]) -> Result<String, &'static str> { ok("slept") }
 fn cmd_env(_: &[&str]) -> Result<String, &'static str> { ok("env: empty") }

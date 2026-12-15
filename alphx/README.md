@@ -50,7 +50,8 @@ Requirements: gcc + binutils (objcopy) in WSL Ubuntu. No other dependencies.
 ## Runtime environment
 `ars` connects the kernel command channel to QEMU serial:
 `ALPHX_HOST` (default `172.27.192.1`), `ALPHX_PORT` (default `1235`).
-Start QEMU (Windows) with `-serial tcp:0.0.0.0:1235,server`.
+Start QEMU (Windows) with `-serial tcp:127.0.0.1:1235,server` (loopback only —
+never `0.0.0.0`, which exposes the console without transport authentication).
 
 ## Make your own app
 ```bash

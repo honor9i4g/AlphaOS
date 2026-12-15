@@ -2092,8 +2092,11 @@ extern "C" fn kmain() -> ! {
     // No graphics, no in-kernel keyboard input — commands arrive on COM1.
     serial::init();
     serial::write("\r\n=== AlphaOS ACC Terminal (text-only) ===\r\n");
-    serial::write("Type 'help' for commands, 'q' to exit.\r\n");
+    // M12: the ACC channel is reachable over QEMU's serial port, so require an
+    // explicit token before accepting any command. The token is never echoed.
+    serial::write("ACC locked: send 'auth <token>' to unlock.\r\n");
     let mut line = alloc::string::String::new();
+    let mut acc_authenticated = false;
 
     loop {
         if let Some(b) = serial::try_get_byte() {
@@ -2101,6 +2104,18 @@ extern "C" fn kmain() -> ! {
                 8 | 127 => { line.pop(); }
                 10 | 13 => {
                     if !line.is_empty() {
+                        if !acc_authenticated {
+                            let expected = alloc::format!("auth {}", crate::alpha_cmd::ACC_TOKEN);
+                            if line == expected {
+                                acc_authenticated = true;
+                                serial::write("ACC authenticated\r\n");
+                            } else {
+                                serial::write("ACC locked: authentication failed\r\n");
+                            }
+                            line.clear();
+                            serial::write("acc> ");
+                            continue;
+                        }
                         match crate::alpha_cmd::dispatch(&line) {
                             Ok(out) => {
                                 if !out.is_empty() { serial::write(&out); serial::write("\r\n"); }
@@ -8999,7 +9014,7 @@ fn close_socket_handle(handle: u64) -> syscall::SyscallResult {
     syscall::SyscallResult { value: 0, error: 0 }
 }
 
-fn reboot_system(cmd: u64) -> syscall::SyscallResult {
+pub(crate) fn reboot_system(cmd: u64) -> syscall::SyscallResult {
     match cmd {
         0 => unsafe {
             // Keyboard controller reset pulse.

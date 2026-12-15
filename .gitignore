@@ -11,3 +11,5 @@ target/
 test_ntfs.img
 m10_*.vhd
 m10_chkdsk.log
+_m13_tmp/
+m13_results.txt
