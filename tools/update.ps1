@@ -1,11 +1,19 @@
 # AlphaOS updater — fetches the private update manifest, verifies every delta
 # with sha256, stages the files, and records what was applied in updates.json.
-# Usage: .\tools\update.ps1 [-Apply] [-Manifest <url>]
-#   -Apply  copies staged files into the repo esp/ staging tree.
+# Usage: .\tools\update.ps1 -Server <url> [-Apply] [-Manifest <url>]
+#   -Server   base URL of the update server (no default; supplied by the user).
+#   -Apply    copies staged files into the repo esp/ staging tree.
+param(
+    [string]$Server,
+    [string]$Manifest,
+    [switch]$Apply
+)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-$server = 'https://doodleworld.pages.dev'
-$manifestUrl = if ($Manifest) { $Manifest } else { "$server/latest.json" }
+if (-not $Server -and -not $Manifest) {
+    throw 'no update server configured; pass -Server <url> or -Manifest <url>'
+}
+$manifestUrl = if ($Manifest) { $Manifest } else { "$Server/latest.json" }
 $stage = Join-Path $repo '_update_stage'
 $history = Join-Path $repo 'updates.json'
 $tmp = Join-Path $repo '_update_tmp'
@@ -29,7 +37,8 @@ foreach ($u in $manifest.updates) {
     $name = [IO.Path]::GetFileName($u.file)
     $url = $u.url
     if (-not $url -or $url -eq '...') {
-        $url = "$server/deltas/$name-$($manifest.version)"
+        if (-not $Server) { throw "no download URL for $($u.file) and no -Server configured" }
+        $url = "$Server/deltas/$name-$($manifest.version)"
     }
     $dest = Join-Path $stage $name
     Write-Host "  $($u.file) <- $url"

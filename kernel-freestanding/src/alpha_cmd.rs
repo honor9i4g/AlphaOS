@@ -237,16 +237,14 @@ fn cmd_shutdown(_: &[&str]) -> Result<String, &'static str> {
     ok("shutdown requested")
 }
 
-/// Private update server (host-side tool `tools/update.ps1` performs the
-/// transfer; the freestanding kernel has no TCP/TLS stack yet).
-const UPDATE_SERVER: &str = "https://doodleworld.pages.dev";
-const UPDATE_MANIFEST: &str = "/latest.json";
+/// Update server is intentionally unset. Set it only when the user provides
+/// the private domain and explicitly asks for it to be added.
+const UPDATE_SERVER: &str = "";
 fn cmd_update(_: &[&str]) -> Result<String, &'static str> {
-    Ok(alloc::format!(
-        "update server: {}{} (run tools/update.ps1 on the host)",
-        UPDATE_SERVER,
-        UPDATE_MANIFEST
-    ))
+    if UPDATE_SERVER.is_empty() {
+        return Err("no update server configured");
+    }
+    Ok(alloc::format!("update server: {} (run tools/update.ps1 on the host)", UPDATE_SERVER))
 }
 fn cmd_date(_: &[&str]) -> Result<String, &'static str> { ok("date: see clock syscall") }
 fn cmd_sleep(_: &[&str]) -> Result<String, &'static str> { ok("slept") }

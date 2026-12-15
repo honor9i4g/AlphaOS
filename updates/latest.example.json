@@ -1,9 +1,0 @@
-{
-  "version": "1.2.0",
-  "updates": [
-    { "file": "/bin/sh",      "url": "https://doodleworld.pages.dev/deltas/sh-1.2.0",      "sha256": "<sha256 of sh delta>" },
-    { "file": "/usr/bin/ls",  "url": "https://doodleworld.pages.dev/deltas/ls-1.2.0",      "sha256": "<sha256 of ls delta>" },
-    { "file": "/boot/kernel", "url": "https://doodleworld.pages.dev/deltas/kernel-1.2.0", "sha256": "<sha256 of kernel delta>" }
-  ],
-  "reboot": true
-}
