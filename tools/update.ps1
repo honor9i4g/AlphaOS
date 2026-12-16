@@ -41,6 +41,10 @@ function Get-VerifiedPart([string]$url, [string]$expected, [string]$path) {
 }
 
 $applied = @()
+$ausLines = [System.Collections.Generic.List[string]]::new()
+$ausLines.Add('# AlphaOS Update Script')
+$ausLines.Add("SERVER $Server")
+$ausLines.Add('MANIFEST /latest.json')
 foreach ($u in $manifest.updates) {
     if (-not $u.file -or -not $u.sha256) { throw "malformed manifest entry for $($u.file)" }
     $name = [IO.Path]::GetFileName($u.file)
@@ -71,12 +75,16 @@ foreach ($u in $manifest.updates) {
             throw "assembled sha256 mismatch for $($u.file)"
         }
         Write-Host "  $($u.file): $partsCount parts reassembled ($hash)"
+        for ($i = 0; $i -lt $u.parts.Count; $i++) {
+            $ausLines.Add("PART $($u.file) $i $($u.parts[$i].sha256.ToLowerInvariant())")
+        }
     } else {
         $url = $u.url
         if (-not $url -or $url -eq '...') { $url = "$Server/deltas/$name-$($manifest.version)" }
         $null = Get-VerifiedPart $url $u.sha256 $dest
         Write-Host "  $($u.file): verified ($((Get-Item $dest).Length) bytes)"
     }
+    $ausLines.Add("FILE $($u.file) $($u.sha256.ToLowerInvariant())")
 
     $applied += [pscustomobject]@{
         file = $u.file
@@ -85,6 +93,11 @@ foreach ($u in $manifest.updates) {
         staged = $dest
     }
 }
+
+$ausLines.Add("REBOOT $([bool]$manifest.reboot)")
+$ausFile = Join-Path $stage 'update.aus'
+$ausLines | Set-Content $ausFile
+Write-Host "wrote $ausFile"
 
 $record = [pscustomobject]@{
     version = $manifest.version

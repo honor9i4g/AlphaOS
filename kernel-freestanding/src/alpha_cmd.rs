@@ -242,12 +242,58 @@ const UPDATE_SERVER: &str = "https://alphaos-update.pages.dev";
 /// Maximum size of one download chunk (25 MiB). Larger updates are split into
 /// numbered parts and reassembled before verification.
 pub const UPDATE_MAX_PART: u64 = 25 * 1024 * 1024;
-fn cmd_update(_: &[&str]) -> Result<String, &'static str> {
-    Ok(alloc::format!(
-        "update server: {}/latest.json (max part {} MiB; run tools/update.ps1)",
-        UPDATE_SERVER,
-        UPDATE_MAX_PART / (1024 * 1024)
-    ))
+fn cmd_update(a: &[&str]) -> Result<String, &'static str> {
+    if a.is_empty() {
+        return Ok(alloc::format!(
+            "update server: {}/latest.json (max part {} MiB; run tools/update.ps1 or update <file.aus>)",
+            UPDATE_SERVER,
+            UPDATE_MAX_PART / (1024 * 1024)
+        ));
+    }
+    if !crate::ntfs::is_mounted() { return Err("no NTFS volume mounted"); }
+    let path = a[0];
+    let mut text_buf = [0u8; 8192];
+    let (n, _) = crate::ntfs::read_at(path, 0, &mut text_buf)
+        .map_err(|_| "cannot read .aus file")?;
+    let text = core::str::from_utf8(&text_buf[..n]).map_err(|_| "invalid .aus text")?;
+    let script = crate::aus::Script::parse(text)?;
+    let mut out = alloc::format!("{} .aus directives\n", script.count);
+    for d in script.directives.iter().take(script.count) {
+        match d {
+            Some(crate::aus::Directive::Server(url)) => {
+                out.push_str("SERVER "); out.push_str(url); out.push('\n');
+            }
+            Some(crate::aus::Directive::Manifest(p)) => {
+                out.push_str("MANIFEST "); out.push_str(p); out.push('\n');
+            }
+            Some(crate::aus::Directive::File { target, sha256 }) => {
+                out.push_str("FILE "); out.push_str(target);
+                out.push_str(if verify_file(target, sha256) { " verified\n" } else { " MISSING/HASH-FAIL\n" });
+            }
+            Some(crate::aus::Directive::Part { target, index, sha256 }) => {
+                out.push_str("PART "); out.push_str(target);
+                out.push_str(&alloc::format!(" #{} {}", index, sha256));
+                out.push('\n');
+            }
+            Some(crate::aus::Directive::Reboot(r)) => {
+                out.push_str(if *r { "REBOOT true\n" } else { "REBOOT false\n" });
+            }
+            None => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Verify a locally staged file against the hash in the .aus script.
+fn verify_file(path: &str, expected: &str) -> bool {
+    let Ok((size, is_dir)) = crate::ntfs::metadata(path) else { return false; };
+    if is_dir || size == 0 || size > 32 * 1024 * 1024 { return false; }
+    let mut data = alloc::vec![0u8; size as usize];
+    let Ok((n, _)) = crate::ntfs::read_at(path, 0, &mut data) else { return false; };
+    if n != data.len() { return false; }
+    let digest = crate::sha256::sha256(&data);
+    let got = crate::sha256::hex(&digest);
+    got[..] == expected.as_bytes()[..]
 }
 fn cmd_date(_: &[&str]) -> Result<String, &'static str> { ok("date: see clock syscall") }
 fn cmd_sleep(_: &[&str]) -> Result<String, &'static str> { ok("slept") }

@@ -20,6 +20,9 @@ mod serial;
 mod smp;
 mod bad_sectors;
 mod security;
+mod net;
+mod sha256;
+mod aus;
 
 mod alpha_cmd;
 
@@ -1979,6 +1982,7 @@ extern "C" fn kmain() -> ! {
     if let Some(response) = MP_REQUEST.get_response() {
         crate::smp::start(response);
     }
+    crate::net::init();
     if cpu_supports_nx() {
         let efer = unsafe { read_msr(0xC000_0080) } | (1 << 11);
         unsafe {

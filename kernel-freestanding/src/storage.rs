@@ -297,7 +297,7 @@ fn init_dma() {
     }
 }
 
-fn pci_read_config(bus: u8, slot: u8, func: u8, offset: u8) -> u32 {
+pub(crate) fn pci_read_config(bus: u8, slot: u8, func: u8, offset: u8) -> u32 {
     let address: u32 = 0x8000_0000
         | (bus as u32) << 16
         | (slot as u32) << 11
@@ -311,7 +311,7 @@ fn pci_read_config(bus: u8, slot: u8, func: u8, offset: u8) -> u32 {
     value
 }
 
-fn pci_write_config(bus: u8, slot: u8, func: u8, offset: u8, value: u32) {
+pub(crate) fn pci_write_config(bus: u8, slot: u8, func: u8, offset: u8, value: u32) {
     let address: u32 = 0x8000_0000
         | (bus as u32) << 16
         | (slot as u32) << 11
@@ -323,7 +323,7 @@ fn pci_write_config(bus: u8, slot: u8, func: u8, offset: u8, value: u32) {
     }
 }
 
-fn pci_read_bar(bus: u8, slot: u8, func: u8, bar_index: u8) -> u32 {
+pub(crate) fn pci_read_bar(bus: u8, slot: u8, func: u8, bar_index: u8) -> u32 {
     pci_read_config(bus, slot, func, 0x10 + bar_index * 4)
 }
 

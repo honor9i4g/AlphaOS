@@ -404,7 +404,14 @@ local file into <=25 MiB parts and prints the manifest entry. The site lives in
 the sibling folder `../AlphaOS-Update/` and is deployed with:
 `wrangler pages deploy --project-name alphaos-update --branch production`. The
 freestanding kernel has no TCP/TLS stack, so transfer and reassembly run on the
-host.
+host. The host tool writes an `.aus` (AlphaOS Update Script) file containing
+`SERVER`, `MANIFEST`, `FILE`, `PART` and `REBOOT` directives. The ACC command
+`update <file.aus>` parses it from NTFS and verifies any locally staged files
+with the kernel's own SHA-256 implementation.
+
+A minimal polling e1000 driver (`net.rs`) is present for QEMU virtual Ethernet;
+`tools/net_check.ps1` boots a VM with `-device e1000` to check detection/link.
+There is still no TCP/IP or TLS stack, so no HTTPS download happens in-kernel.
 
 ## UEFI shell/kernel features
 
