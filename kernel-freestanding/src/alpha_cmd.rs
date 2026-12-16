@@ -260,6 +260,35 @@ fn cmd_update(a: &[&str]) -> Result<String, &'static str> {
     let text = core::str::from_utf8(&text_buf[..n]).map_err(|_| "invalid .aus text")?;
     let script = crate::aus::Script::parse(text)?;
     let mut out = alloc::format!("{} .aus directives\n", script.count);
+
+    // Collect chunked targets, then let the OS join the pieces itself.
+    let mut targets: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+    for d in script.directives.iter().take(script.count) {
+        if let Some(crate::aus::Directive::Part { target, .. }) = d {
+            if !targets.iter().any(|t| t == target) {
+                targets.push(alloc::string::String::from(*target));
+            }
+        }
+    }
+    for target in &targets {
+        let mut entries: alloc::vec::Vec<(usize, &str)> = alloc::vec::Vec::new();
+        let mut expected = "";
+        for d in script.directives.iter().take(script.count) {
+            match d {
+                Some(crate::aus::Directive::Part { target: t, index, sha256 })
+                    if t == target => entries.push((*index, *sha256)),
+                Some(crate::aus::Directive::File { target: t, sha256 })
+                    if t == target => expected = *sha256,
+                _ => {}
+            }
+        }
+        entries.sort_by_key(|(i, _)| *i);
+        match join_parts(target, &entries, expected) {
+            Ok(size) => out.push_str(&alloc::format!("JOIN {} {} bytes verified+applied\n", target, size)),
+            Err(e) => out.push_str(&alloc::format!("JOIN {} FAILED: {}\n", target, e)),
+        }
+    }
+
     for d in script.directives.iter().take(script.count) {
         match d {
             Some(crate::aus::Directive::Server(url)) => {
@@ -269,21 +298,43 @@ fn cmd_update(a: &[&str]) -> Result<String, &'static str> {
                 out.push_str("MANIFEST "); out.push_str(p); out.push('\n');
             }
             Some(crate::aus::Directive::File { target, sha256 }) => {
-                out.push_str("FILE "); out.push_str(target);
-                out.push_str(if verify_file(target, sha256) { " verified\n" } else { " MISSING/HASH-FAIL\n" });
-            }
-            Some(crate::aus::Directive::Part { target, index, sha256 }) => {
-                out.push_str("PART "); out.push_str(target);
-                out.push_str(&alloc::format!(" #{} {}", index, sha256));
-                out.push('\n');
+                if !targets.iter().any(|t| t == target) {
+                    out.push_str("FILE "); out.push_str(target);
+                    out.push_str(if verify_file(target, sha256) { " verified\n" } else { " MISSING/HASH-FAIL\n" });
+                }
             }
             Some(crate::aus::Directive::Reboot(r)) => {
                 out.push_str(if *r { "REBOOT true\n" } else { "REBOOT false\n" });
             }
-            None => {}
+            _ => {}
         }
     }
     Ok(out)
+}
+
+/// Join `<target>.partN` files in index order, verify each part and the
+/// assembled image, then apply the result to `target`.
+fn join_parts(target: &str, parts: &[(usize, &str)], expected: &str)
+    -> Result<usize, &'static str>
+{
+    if parts.is_empty() { return Err("no parts"); }
+    let mut joined: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    for (index, hash) in parts {
+        let part_path = alloc::format!("{}.part{}", target, index);
+        let (size, is_dir) = crate::ntfs::metadata(&part_path).map_err(|_| "part missing")?;
+        if is_dir || size == 0 || size > UPDATE_MAX_PART { return Err("bad part size"); }
+        if joined.len() + size as usize > 32 * 1024 * 1024 { return Err("update too large"); }
+        let mut data = alloc::vec![0u8; size as usize];
+        let (n, _) = crate::ntfs::read_at(&part_path, 0, &mut data).map_err(|_| "part read failed")?;
+        if n != data.len() { return Err("short part"); }
+        let got = crate::sha256::hex(&crate::sha256::sha256(&data));
+        if &got[..] != hash.as_bytes() { return Err("part hash mismatch"); }
+        joined.extend_from_slice(&data);
+    }
+    let got = crate::sha256::hex(&crate::sha256::sha256(&joined));
+    if &got[..] != expected.as_bytes() { return Err("assembled hash mismatch"); }
+    crate::ntfs::write_at(target, 0, &joined).map_err(|_| "apply failed")?;
+    Ok(joined.len())
 }
 
 /// Verify a locally staged file against the hash in the .aus script.

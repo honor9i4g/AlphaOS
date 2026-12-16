@@ -403,10 +403,12 @@ QEMU/ACPI ports, and `update` reports the configured update server
 `https://alphaos-update.pages.dev/latest.json` with a 25 MiB part cap.
 
 `tools/update.ps1` fetches that manifest, verifies every download with `sha256`,
-reassembles chunked updates in manifest order, stages files under
-`_update_stage/`, and records what was applied in `updates.json`. Run with
-`-Apply` to copy staged files into `esp/`. `tools/split-update.ps1` splits a
-local file into <=25 MiB parts and prints the manifest entry. The site lives in
+stages parts and files under `_update_stage/`, and records what was applied in
+`updates.json`. `tools/split-update.ps1` splits a file over 25 MiB into parts and
+prints the manifest entry. The kernel also joins pieces itself: `update
+<file.aus>` reads `<target>.partN` files in index order, verifies each part hash
+and the assembled hash, then applies the result. Run with `-Apply` to copy
+staged files into `esp/`. The site lives in
 the sibling folder `../AlphaOS-Update/` and is deployed with:
 `wrangler pages deploy --project-name alphaos-update --branch production`. The
 freestanding kernel has no TCP/TLS stack, so transfer and reassembly run on the

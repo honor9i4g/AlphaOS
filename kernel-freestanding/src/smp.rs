@@ -284,7 +284,19 @@ pub fn self_test() -> bool {
     // Give APs time to start, pass their private FPU check, and drain the
     // shared runnable queue across cores.
     for _ in 0..20 { busy_wait(); }
-    crate::debug_write("M11 SMP diag: finished=");
+    crate::debug_write("M11 SMP diag: aps=");
+    crate::debug_write_decimal(expected as u64);
+    crate::debug_write(" active=");
+    for i in 0..MAX_CPUS {
+        crate::debug_write_decimal(AP_ACTIVE[i].load(Ordering::Acquire) as u64);
+        crate::debug_write(",");
+    }
+    crate::debug_write(" fpu=");
+    for i in 0..MAX_CPUS {
+        crate::debug_write_decimal(AP_FPU_OK[i].load(Ordering::Acquire) as u64);
+        crate::debug_write(",");
+    }
+    crate::debug_write(" finished=");
     crate::debug_write_decimal(AP_FINISHED.load(Ordering::Acquire) as u64);
     crate::debug_write(" failures=");
     crate::debug_write_decimal(AP_FAILURES.load(Ordering::Acquire) as u64);

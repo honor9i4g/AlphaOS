@@ -56,7 +56,7 @@ foreach ($u in $manifest.updates) {
         # manifest order and verify the assembled hash before staging.
         $partFiles = @()
         foreach ($p in $u.parts) {
-            $partFile = Join-Path $tmp "$name.part$($partsCount)"
+            $partFile = Join-Path $stage "$name.part$($partsCount)"
             $null = Get-VerifiedPart $p.url $p.sha256 $partFile
             $partFiles += $partFile
             $partsCount++
