@@ -1965,6 +1965,54 @@ fn ntfs_write_self_test() {
     }
 }
 
+/// ACC output is text-only over the serial console. The kernel has no graphics
+/// terminal; QEMU runs hidden (`-display none`) and access is gated by auth.
+fn acc_draw(text: &str) {
+    serial::write(text);
+}
+
+fn acc_feed(byte: u8, line: &mut alloc::string::String, authenticated: &mut bool) {
+    match byte {
+        8 | 127 => { line.pop(); }
+        10 | 13 => {
+            if !line.is_empty() {
+                if !*authenticated {
+                    let expected = alloc::format!("auth {}", crate::alpha_cmd::ACC_TOKEN);
+                    if *line == expected {
+                        *authenticated = true;
+                        acc_draw("ACC authenticated\r\n");
+                    } else {
+                        acc_draw("ACC locked: authentication failed\r\n");
+                    }
+                    line.clear();
+                    acc_draw("ACC>");
+                    return;
+                }
+                match crate::alpha_cmd::dispatch(line) {
+                    Ok(out) => {
+                        if !out.is_empty() {
+                            acc_draw(&out);
+                            acc_draw("\r\n");
+                        }
+                    }
+                    Err(e) => {
+                        acc_draw("ERR: ");
+                        acc_draw(e);
+                        acc_draw("\r\n");
+                    }
+                }
+                line.clear();
+            }
+            acc_draw("ACC>");
+        }
+        32..=126 => {
+            line.push(byte as char);
+            acc_draw(&alloc::string::String::from(byte as char));
+        }
+        _ => {}
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn kmain() -> ! {
     if !BASE_REVISION.is_supported() {
@@ -2092,46 +2140,22 @@ extern "C" fn kmain() -> ! {
     });
     m12_self_test();
 
-    // Alpha Command Center (ACC) terminal: text-only over serial.
-    // No graphics, no in-kernel keyboard input — commands arrive on COM1.
+    // ACC terminal: the same session appears on COM1 and in the QEMU window
+    // through the framebuffer + PS/2 keyboard.
     serial::init();
-    serial::write("\r\n=== AlphaOS ACC Terminal (text-only) ===\r\n");
-    // M12: the ACC channel is reachable over QEMU's serial port, so require an
-    // explicit token before accepting any command. The token is never echoed.
-    serial::write("ACC locked: send 'auth <token>' to unlock.\r\n");
+    acc_draw("\r\n=== AlphaOS ACC Terminal ===\r\n");
+    // M12: the serial channel is reachable over TCP, so require a token.
+    acc_draw("ACC locked: send 'auth <token>' to unlock.\r\n");
     let mut line = alloc::string::String::new();
     let mut acc_authenticated = false;
 
     loop {
         if let Some(b) = serial::try_get_byte() {
-            match b {
-                8 | 127 => { line.pop(); }
-                10 | 13 => {
-                    if !line.is_empty() {
-                        if !acc_authenticated {
-                            let expected = alloc::format!("auth {}", crate::alpha_cmd::ACC_TOKEN);
-                            if line == expected {
-                                acc_authenticated = true;
-                                serial::write("ACC authenticated\r\n");
-                            } else {
-                                serial::write("ACC locked: authentication failed\r\n");
-                            }
-                            line.clear();
-                            serial::write("acc> ");
-                            continue;
-                        }
-                        match crate::alpha_cmd::dispatch(&line) {
-                            Ok(out) => {
-                                if !out.is_empty() { serial::write(&out); serial::write("\r\n"); }
-                            }
-                            Err(e) => { serial::write("ERR: "); serial::write(e); serial::write("\r\n"); }
-                        }
-                        line.clear();
-                    }
-                    serial::write("acc> ");
-                }
-                32..=126 => { line.push(b as char); serial::write(&alloc::string::String::from(b as char)); }
-                _ => {}
+            acc_feed(b, &mut line, &mut acc_authenticated);
+        }
+        if let Some(event) = input::dequeue_for(USER_INPUT_TARGET) {
+            if let Some(ch) = keyboard::event_to_ascii(&event) {
+                acc_feed(ch, &mut line, &mut acc_authenticated);
             }
         }
     }

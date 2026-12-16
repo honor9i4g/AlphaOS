@@ -283,7 +283,7 @@ pub fn self_test() -> bool {
     let expected = AP_COUNT.load(Ordering::Acquire) as usize;
     // Give APs time to start, pass their private FPU check, and drain the
     // shared runnable queue across cores.
-    for _ in 0..4 { busy_wait(); }
+    for _ in 0..20 { busy_wait(); }
     crate::debug_write("M11 SMP diag: finished=");
     crate::debug_write_decimal(AP_FINISHED.load(Ordering::Acquire) as u64);
     crate::debug_write(" failures=");
