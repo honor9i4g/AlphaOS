@@ -57,7 +57,7 @@ try {
     Write-Host "  update: $($upd -replace '[\r\n]+',' ')"
     $c.Close()
     $ok = ($before -match 'ACC locked') -and ($auth -match 'ACC authenticated') -and
-          ($after -match 'ACC commands') -and ($upd -match 'no update server configured')
+          ($after -match 'ACC commands') -and ($upd -match 'alphaos-update.pages.dev')
     Write-Host "ACC auth check: $($ok -as [string])"
     if (-not $ok) { exit 1 }
 } catch { Write-Host "connect failed: $($_.Exception.Message)"; exit 1 }

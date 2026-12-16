@@ -237,14 +237,17 @@ fn cmd_shutdown(_: &[&str]) -> Result<String, &'static str> {
     ok("shutdown requested")
 }
 
-/// Update server is intentionally unset. Set it only when the user provides
-/// the private domain and explicitly asks for it to be added.
-const UPDATE_SERVER: &str = "";
+/// Update server configured by the user.
+const UPDATE_SERVER: &str = "https://alphaos-update.pages.dev";
+/// Maximum size of one download chunk (25 MiB). Larger updates are split into
+/// numbered parts and reassembled before verification.
+pub const UPDATE_MAX_PART: u64 = 25 * 1024 * 1024;
 fn cmd_update(_: &[&str]) -> Result<String, &'static str> {
-    if UPDATE_SERVER.is_empty() {
-        return Err("no update server configured");
-    }
-    Ok(alloc::format!("update server: {} (run tools/update.ps1 on the host)", UPDATE_SERVER))
+    Ok(alloc::format!(
+        "update server: {}/latest.json (max part {} MiB; run tools/update.ps1)",
+        UPDATE_SERVER,
+        UPDATE_MAX_PART / (1024 * 1024)
+    ))
 }
 fn cmd_date(_: &[&str]) -> Result<String, &'static str> { ok("date: see clock syscall") }
 fn cmd_sleep(_: &[&str]) -> Result<String, &'static str> { ok("slept") }
