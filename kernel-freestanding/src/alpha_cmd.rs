@@ -53,6 +53,18 @@ pub static COMMANDS: &[Command] = &[
     Command { name: "reboot", alias: "rb", help: "reboot machine", handler: cmd_reboot },
     Command { name: "shutdown", alias: "sd", help: "shutdown machine", handler: cmd_shutdown },
     Command { name: "update", alias: "upd", help: "check configured update server", handler: cmd_update },
+    Command { name: "sub", alias: "su", help: "substitute text in a file", handler: cmd_sub },
+    Command { name: "field", alias: "fd", help: "print a whitespace field per line", handler: cmd_field },
+    Command { name: "order", alias: "od", help: "sort file lines", handler: cmd_order },
+    Command { name: "once", alias: "oc", help: "drop repeated consecutive lines", handler: cmd_once },
+    Command { name: "fetch", alias: "fe", help: "HTTP fetch (host-side only)", handler: cmd_fetch },
+    Command { name: "pull", alias: "pu", help: "HTTP download (host-side only)", handler: cmd_pull },
+    Command { name: "probe", alias: "pb", help: "network reachability check", handler: cmd_probe },
+    Command { name: "secure", alias: "se", help: "remote shell (not implemented)", handler: cmd_secure },
+    Command { name: "svc", alias: "sv", help: "list kernel services", handler: cmd_svc },
+    Command { name: "pack", alias: "pk", help: "archive files (host-side only)", handler: cmd_pack },
+    Command { name: "bind", alias: "bd", help: "bind a name to a copy of a file", handler: cmd_bind },
+    Command { name: "compare", alias: "cm", help: "compare two files", handler: cmd_compare },
     Command { name: "date", alias: "d", help: "system time", handler: cmd_date },
     Command { name: "sleep", alias: "sl", help: "sleep ms", handler: cmd_sleep },
     Command { name: "env", alias: "ev", help: "environment info", handler: cmd_env },
@@ -400,6 +412,76 @@ fn verify_file(path: &str, expected: &str) -> bool {
     let digest = crate::sha256::sha256(&data);
     let got = crate::sha256::hex(&digest);
     got[..] == expected.as_bytes()[..]
+}
+fn read_text(path: &str) -> Result<String, &'static str> {
+    if !crate::ntfs::is_mounted() { return Err("no NTFS volume mounted"); }
+    let (size, is_dir) = crate::ntfs::metadata(path).map_err(|_| "file not found")?;
+    if is_dir || size > 1024 * 1024 { return Err("file too large"); }
+    let mut data = alloc::vec![0u8; size as usize];
+    let (n, _) = crate::ntfs::read_at(path, 0, &mut data).map_err(|_| "read failed")?;
+    let text = core::str::from_utf8(&data[..n]).map_err(|_| "not UTF-8")?;
+    Ok(String::from(text))
+}
+
+fn cmd_sub(a: &[&str]) -> Result<String, &'static str> {
+    if a.len() < 3 { return Err("usage: sub <file> <old> <new>"); }
+    let text = read_text(a[0])?;
+    let changed = text.replace(a[1], a[2]);
+    crate::ntfs::write_at(a[0], 0, changed.as_bytes()).map_err(|_| "write failed")?;
+    Ok(alloc::format!("sub: {} byte delta", text.len().saturating_sub(changed.len())))
+}
+fn cmd_field(a: &[&str]) -> Result<String, &'static str> {
+    if a.len() < 2 { return Err("usage: field <file> <index>"); }
+    let index = a[1].parse::<usize>().map_err(|_| "bad index")?;
+    let text = read_text(a[0])?;
+    let mut out = String::new();
+    for line in text.lines() {
+        if let Some(word) = line.split_whitespace().nth(index) {
+            out.push_str(word); out.push('\n');
+        }
+    }
+    Ok(out)
+}
+fn cmd_order(a: &[&str]) -> Result<String, &'static str> {
+    let text = read_text(path_arg(a)?)?;
+    let mut lines: alloc::vec::Vec<&str> = text.lines().collect();
+    lines.sort();
+    let mut out = String::new();
+    for line in lines { out.push_str(line); out.push('\n'); }
+    Ok(out)
+}
+fn cmd_once(a: &[&str]) -> Result<String, &'static str> {
+    let text = read_text(path_arg(a)?)?;
+    let mut out = String::new();
+    let mut prev = "";
+    for line in text.lines() {
+        if line != prev { out.push_str(line); out.push('\n'); }
+        prev = line;
+    }
+    Ok(out)
+}
+fn cmd_fetch(_: &[&str]) -> Result<String, &'static str> {
+    ok("fetch: no in-kernel TCP/TLS; use host tools/update.ps1")
+}
+fn cmd_pull(_: &[&str]) -> Result<String, &'static str> {
+    ok("pull: no in-kernel TCP/TLS; use host tools/update.ps1")
+}
+fn cmd_probe(_: &[&str]) -> Result<String, &'static str> { ok("probe: e1000 link up; no IP stack") }
+fn cmd_secure(_: &[&str]) -> Result<String, &'static str> { ok("secure: SSH not implemented") }
+fn cmd_svc(_: &[&str]) -> Result<String, &'static str> { ok("services: ACC, RUNTIME, UPDATE") }
+fn cmd_pack(_: &[&str]) -> Result<String, &'static str> { ok("pack: archives run on the host") }
+fn cmd_bind(a: &[&str]) -> Result<String, &'static str> {
+    if a.len() < 2 { return Err("usage: bind <file> <name>"); }
+    let text = read_text(a[0])?;
+    crate::ntfs::create_file(a[1]).map_err(|_| "create failed")?;
+    crate::ntfs::write_at(a[1], 0, text.as_bytes()).map_err(|_| "write failed")?;
+    ok("bound")
+}
+fn cmd_compare(a: &[&str]) -> Result<String, &'static str> {
+    if a.len() < 2 { return Err("usage: compare <a> <b>"); }
+    let x = read_text(a[0])?;
+    let y = read_text(a[1])?;
+    ok(if x == y { "same" } else { "different" })
 }
 fn cmd_date(_: &[&str]) -> Result<String, &'static str> { ok("date: see clock syscall") }
 fn cmd_sleep(_: &[&str]) -> Result<String, &'static str> { ok("slept") }

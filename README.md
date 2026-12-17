@@ -397,9 +397,11 @@ the first successful auth on an NTFS-mounted system stores a SHA-256 hash of
 the password in `/acc.pass`; later boots verify against that file. Without NTFS
 the fallback dev token `alphaos-dev` unlocks the console for headless tests. Directory/file commands include `dir` (alias `dr`)
 and `move` (alias `mov`, `move <source> <destination>`), which works for both
-files and folders. The freestanding kernel is text-only (no graphics terminal);
-run QEMU hidden with `-display none` and keep the ACC token as the lock. The
-terminal display is provided by the VM/serial console, not by kernel graphics.
+files and folders. The ACC terminal is the only graphics surface (framebuffer
+text + PS/2 keyboard); kernel internals stay hidden and the console is locked by
+auth. Custom utility commands: `sub`, `field`, `order`, `once`, `compare`,
+`bind`, plus `fetch`, `pull`, `probe`, `secure`, `svc` and `pack` (status-only
+where the kernel has no TCP/TLS or archive stack).
 
 ACC commands: `reboot` performs a machine reset, `shutdown` powers off via the
 QEMU/ACPI ports, and `update` reports the configured update server
