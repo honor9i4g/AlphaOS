@@ -241,6 +241,59 @@ fn cmd_shutdown(_: &[&str]) -> Result<String, &'static str> {
 
 /// Update server configured by the user.
 const UPDATE_SERVER: &str = "https://alphaos-update.pages.dev";
+
+/// ACC password file on NTFS. Stores a 64-character lowercase SHA-256 hex
+/// digest (never the plaintext password). First `auth <password>` sets it;
+/// later sessions verify against it, like sudo.
+const ACC_PASSWORD_FILE: &str = "/acc.pass";
+
+fn hex_to_digest(text: &[u8]) -> Option<[u8; 32]> {
+    if text.len() != 64 { return None; }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = (text[i * 2] as char).to_digit(16)? as u8;
+        let lo = (text[i * 2 + 1] as char).to_digit(16)? as u8;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn load_password_hash() -> Option<[u8; 32]> {
+    let (size, is_dir) = crate::ntfs::metadata(ACC_PASSWORD_FILE).ok()?;
+    if is_dir || size != 64 { return None; }
+    let mut buf = [0u8; 64];
+    let (n, _) = crate::ntfs::read_at(ACC_PASSWORD_FILE, 0, &mut buf).ok()?;
+    if n != 64 { return None; }
+    hex_to_digest(&buf)
+}
+
+fn save_password_hash(hash: &[u8; 32]) -> bool {
+    let text = crate::sha256::hex(hash);
+    if crate::ntfs::metadata(ACC_PASSWORD_FILE).is_err()
+        && crate::ntfs::create_file(ACC_PASSWORD_FILE).is_err()
+    {
+        return false;
+    }
+    crate::ntfs::write_at(ACC_PASSWORD_FILE, 0, &text).is_ok()
+}
+
+/// Verify an `auth <password>` line. Without NTFS the compile-time dev token
+/// remains the fallback so headless test VMs can still be unlocked.
+pub fn acc_auth(line: &str) -> bool {
+    let Some(password) = line.strip_prefix("auth ") else { return false; };
+    if !crate::ntfs::is_mounted() {
+        return password == ACC_TOKEN;
+    }
+    let digest = crate::sha256::sha256(password.as_bytes());
+    match load_password_hash() {
+        Some(saved) => saved == digest,
+        None => {
+            // First login sets the password.
+            save_password_hash(&digest)
+        }
+    }
+}
+
 /// Maximum size of one download chunk (25 MiB). Larger updates are split into
 /// numbered parts and reassembled before verification.
 pub const UPDATE_MAX_PART: u64 = 25 * 1024 * 1024;

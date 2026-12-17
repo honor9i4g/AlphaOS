@@ -1965,10 +1965,39 @@ fn ntfs_write_self_test() {
     }
 }
 
-/// ACC output is text-only over the serial console. The kernel has no graphics
-/// terminal; QEMU runs hidden (`-display none`) and access is gated by auth.
+static ACC_ROW: AtomicU64 = AtomicU64::new(0);
+
+/// ACC output is drawn in the QEMU framebuffer (and mirrored on serial). This
+/// is the only graphics the kernel exposes; kernel internals stay hidden and
+/// access is gated by the ACC auth token.
 fn acc_draw(text: &str) {
     serial::write(text);
+    let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
+    if console.is_null() {
+        return;
+    }
+    let console = unsafe { &*console };
+    for part in text.split('\n') {
+        if part.is_empty() {
+            continue;
+        }
+        let row = ACC_ROW.load(Ordering::Relaxed) as usize;
+        let row = if 24 + row.saturating_mul(16) + 16 >= console.height { 0 } else { row };
+        draw_text(
+            console.address,
+            console.width,
+            console.height,
+            console.pitch,
+            console.pixel_format,
+            24,
+            24 + row.saturating_mul(16),
+            part,
+            0x40,
+            0xFF,
+            0x40,
+        );
+        ACC_ROW.store((row + 1) as u64, Ordering::Relaxed);
+    }
 }
 
 fn acc_feed(byte: u8, line: &mut alloc::string::String, authenticated: &mut bool) {
@@ -1977,8 +2006,7 @@ fn acc_feed(byte: u8, line: &mut alloc::string::String, authenticated: &mut bool
         10 | 13 => {
             if !line.is_empty() {
                 if !*authenticated {
-                    let expected = alloc::format!("auth {}", crate::alpha_cmd::ACC_TOKEN);
-                    if *line == expected {
+                    if crate::alpha_cmd::acc_auth(line) {
                         *authenticated = true;
                         acc_draw("ACC authenticated\r\n");
                     } else {
