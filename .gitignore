@@ -21,3 +21,4 @@ _stage_esp.sh
 esp.img
 _vhd_tmp/
 alphaos-ntfs.vhd
+alphaos-ntfs.img

@@ -372,6 +372,19 @@ Implemented hardening:
 ownership, traversal and length limits (7 tests). The kernel self-test reports
 `M12 security: PASS` in QEMU.
 
+## Bootable NTFS disk image
+
+`tools/make_ntfs_vhd.ps1` builds `alphaos-ntfs.img`: an MBR disk with an active
+FAT ESP (bootloader, kernel, Limine) and an NTFS root partition, plus a WAL tail.
+Boot it as the only disk:
+
+```powershell
+qemu-system-x86_64.exe -machine pc -smp 4 -m 512 -display none -drive if=pflash,format=raw,readonly=on,file="C:\Program Files\qemu\share\edk2-x86_64-code.fd" -drive if=pflash,format=raw,file="ovmf-vars.fd" -drive file="alphaos-ntfs.img",format=raw,if=ide,index=0,media=disk -serial tcp:127.0.0.1:1235,server
+```
+
+Verified: NTFS mount, WAL write/read, hibernation refusal and two-boot
+persistence all pass from this single image.
+
 ## M13 release stability (complete)
 
 Supported/verified matrix (this host, not a general hardware claim):
