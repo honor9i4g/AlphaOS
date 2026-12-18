@@ -18,7 +18,7 @@ W=$unix
 rm -f `$W/disk.raw
 truncate -s 512M `$W/disk.raw
 sgdisk -o -n 1:2048:206847 -t 1:EF00 -c 1:ESP `$W/disk.raw >/dev/null
-sgdisk -n 2:206848:0 -t 2:0700 -c 2:ALPHAOS `$W/disk.raw >/dev/null
+sgdisk -n 2:206848:0 -t 2:EBD0A0A2-B9E5-4433-87C0-68B6B72699C7 -c 2:ALPHAOS `$W/disk.raw >/dev/null
 mformat -i `"`$W/disk.raw@@1048576`" -F -v ESP ::
 mmd -i `"`$W/disk.raw@@1048576`" ::/EFI ::/EFI/BOOT ::/boot
 mcopy -i `"`$W/disk.raw@@1048576`" -s `"`$W/esp/`"* ::/
