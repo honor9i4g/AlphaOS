@@ -65,6 +65,48 @@ pub static COMMANDS: &[Command] = &[
     Command { name: "pack", alias: "pk", help: "archive files (host-side only)", handler: cmd_pack },
     Command { name: "bind", alias: "bd", help: "bind a name to a copy of a file", handler: cmd_bind },
     Command { name: "compare", alias: "cm", help: "compare two files", handler: cmd_compare },
+    Command { name: "pass", alias: "psw", help: "change password: pass <current> <new>", handler: cmd_pass },
+    Command { name: "list", alias: "lt", help: "list files", handler: cmd_ls },
+    Command { name: "goto", alias: "gt", help: "change directory", handler: cmd_cd },
+    Command { name: "where", alias: "we", help: "print directory", handler: cmd_pwd },
+    Command { name: "newdir", alias: "nd", help: "make directory", handler: cmd_mkdir },
+    Command { name: "dropdir", alias: "dd", help: "remove directory", handler: cmd_rmdir },
+    Command { name: "drop", alias: "dp", help: "remove file", handler: cmd_rm },
+    Command { name: "copy", alias: "cy", help: "copy file", handler: cmd_cp },
+    Command { name: "make", alias: "mke", help: "create empty file", handler: cmd_touch },
+    Command { name: "show", alias: "sw", help: "show file", handler: cmd_cat },
+    Command { name: "first", alias: "fs", help: "first lines of a file", handler: cmd_first },
+    Command { name: "last", alias: "tl", help: "last lines of a file", handler: cmd_last },
+    Command { name: "say", alias: "sy", help: "echo text", handler: cmd_echo },
+    Command { name: "wipe", alias: "wp", help: "clear screen", handler: cmd_clear },
+    Command { name: "seek", alias: "sk", help: "find files by name", handler: cmd_seek },
+    Command { name: "match", alias: "ma", help: "print matching lines", handler: cmd_match },
+    Command { name: "findfile", alias: "ff", help: "locate a file", handler: cmd_findfile },
+    Command { name: "perm", alias: "pm", help: "permissions (stub)", handler: cmd_perm },
+    Command { name: "owner", alias: "ow", help: "ownership (stub)", handler: cmd_owner },
+    Command { name: "whereis", alias: "wi", help: "locate command (stub)", handler: cmd_whereis },
+    Command { name: "guide", alias: "gu", help: "command guide", handler: cmd_help },
+    Command { name: "tasks", alias: "ts", help: "list processes", handler: cmd_ps },
+    Command { name: "topview", alias: "tv", help: "process view", handler: cmd_ps },
+    Command { name: "hview", alias: "hv", help: "process view", handler: cmd_ps },
+    Command { name: "stop", alias: "stp", help: "stop process", handler: cmd_kill },
+    Command { name: "freespace", alias: "fsp", help: "filesystem space", handler: cmd_df },
+    Command { name: "usage", alias: "us", help: "disk usage (stub)", handler: cmd_usage },
+    Command { name: "meminfo", alias: "mif", help: "heap info", handler: cmd_free },
+    Command { name: "sysinfo", alias: "si", help: "system info", handler: cmd_uname },
+    Command { name: "clock", alias: "ck", help: "system time", handler: cmd_date },
+    Command { name: "hist", alias: "hs", help: "command history (stub)", handler: cmd_hist },
+    Command { name: "netcfg", alias: "nc", help: "network config (stub)", handler: cmd_netcfg },
+    Command { name: "netstat2", alias: "ns", help: "network stats (stub)", handler: cmd_netstat },
+    Command { name: "remotecopy", alias: "rc", help: "remote copy (stub)", handler: cmd_remotecopy },
+    Command { name: "squeeze", alias: "sqz", help: "compress (host-side)", handler: cmd_squeeze },
+    Command { name: "unsqueeze", alias: "usq", help: "decompress (host-side)", handler: cmd_unsqueeze },
+    Command { name: "rootup", alias: "ru", help: "elevate (stub)", handler: cmd_rootup },
+    Command { name: "switch", alias: "swu", help: "switch user (stub)", handler: cmd_switch },
+    Command { name: "adduser", alias: "au", help: "add user (stub)", handler: cmd_adduser },
+    Command { name: "deluser", alias: "duu", help: "delete user (stub)", handler: cmd_deluser },
+    Command { name: "aliases", alias: "ali", help: "list aliases", handler: cmd_help },
+    Command { name: "both", alias: "bo", help: "tee (stub)", handler: cmd_both },
     Command { name: "date", alias: "d", help: "system time", handler: cmd_date },
     Command { name: "sleep", alias: "sl", help: "sleep ms", handler: cmd_sleep },
     Command { name: "env", alias: "ev", help: "environment info", handler: cmd_env },
@@ -154,6 +196,7 @@ fn cmd_ls(a: &[&str]) -> Result<String, &'static str> {
     let entries = crate::ntfs::directory_page(path, 0, 64).map_err(ntfs_err)?;
     let mut s = String::from("");
     for (name, is_dir, size) in entries {
+        if name.starts_with('.') { continue; } // hidden system files (e.g. /.acc)
         s.push_str(if is_dir { "[dir] " } else { "[file] " });
         s.push_str(&name);
         s.push_str("  ");
@@ -257,7 +300,7 @@ const UPDATE_SERVER: &str = "https://alphaos-update.pages.dev";
 /// ACC password file on NTFS. Stores a 64-character lowercase SHA-256 hex
 /// digest (never the plaintext password). First `auth <password>` sets it;
 /// later sessions verify against it, like sudo.
-const ACC_PASSWORD_FILE: &str = "/acc.pass";
+const ACC_PASSWORD_FILE: &str = "/.acc";
 
 fn hex_to_digest(text: &[u8]) -> Option<[u8; 32]> {
     if text.len() != 64 { return None; }
@@ -291,6 +334,19 @@ fn save_password_hash(hash: &[u8; 32]) -> bool {
 
 /// Verify an `auth <password>` line. Without NTFS the compile-time dev token
 /// remains the fallback so headless test VMs can still be unlocked.
+/// Change password: `pass <current> <new>`. Requires the current password.
+pub fn acc_change(line: &str) -> bool {
+    let rest = line.strip_prefix("pass ").unwrap_or("");
+    let mut parts = rest.split_whitespace();
+    let Some(old) = parts.next() else { return false; };
+    let Some(new) = parts.next() else { return false; };
+    if parts.next().is_some() { return false; }
+    if !crate::ntfs::is_mounted() { return false; }
+    let Some(saved) = load_password_hash() else { return false; };
+    if saved != crate::sha256::sha256(old.as_bytes()) { return false; }
+    save_password_hash(&crate::sha256::sha256(new.as_bytes()))
+}
+
 pub fn acc_auth(line: &str) -> bool {
     let Some(password) = line.strip_prefix("auth ") else { return false; };
     if !crate::ntfs::is_mounted() {
@@ -482,6 +538,66 @@ fn cmd_compare(a: &[&str]) -> Result<String, &'static str> {
     let x = read_text(a[0])?;
     let y = read_text(a[1])?;
     ok(if x == y { "same" } else { "different" })
+}
+fn cmd_first(a: &[&str]) -> Result<String, &'static str> {
+    let text = read_text(path_arg(a)?)?;
+    let mut out = String::new();
+    for line in text.lines().take(10) { out.push_str(line); out.push('\n'); }
+    Ok(out)
+}
+fn cmd_last(a: &[&str]) -> Result<String, &'static str> {
+    let text = read_text(path_arg(a)?)?;
+    let lines: alloc::vec::Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(10);
+    let mut out = String::new();
+    for line in lines.iter().skip(start) { out.push_str(line); out.push('\n'); }
+    Ok(out)
+}
+fn cmd_seek(a: &[&str]) -> Result<String, &'static str> {
+    if !crate::ntfs::is_mounted() { return Err("no NTFS volume mounted"); }
+    let needle = path_arg(a)?;
+    let entries = crate::ntfs::directory_page("/", 0, 64).map_err(ntfs_err)?;
+    let mut out = String::new();
+    for (name, _, _) in entries {
+        if name.contains(needle) && !name.starts_with('.') {
+            out.push_str(&name); out.push('\n');
+        }
+    }
+    Ok(out)
+}
+fn cmd_match(a: &[&str]) -> Result<String, &'static str> {
+    if a.len() < 2 { return Err("usage: match <file> <text>"); }
+    let text = read_text(a[0])?;
+    let mut out = String::new();
+    for line in text.lines() {
+        if line.contains(a[1]) { out.push_str(line); out.push('\n'); }
+    }
+    Ok(out)
+}
+fn cmd_findfile(a: &[&str]) -> Result<String, &'static str> { cmd_seek(a) }
+macro_rules! stub {
+    ($name:ident, $text:expr) => {
+        fn $name(_: &[&str]) -> Result<String, &'static str> { ok($text) }
+    };
+}
+stub!(cmd_perm, "perm: NTFS ACLs managed by host");
+stub!(cmd_owner, "owner: NTFS ACLs managed by host");
+stub!(cmd_whereis, "whereis: command registry not populated");
+stub!(cmd_usage, "usage: per-directory size not implemented");
+stub!(cmd_hist, "hist: command history not retained");
+stub!(cmd_netcfg, "netcfg: e1000 link up; no IP stack");
+stub!(cmd_netstat, "netstat: no IP stack");
+stub!(cmd_remotecopy, "remotecopy: no SSH/SCP stack");
+stub!(cmd_squeeze, "squeeze: compression runs on the host");
+stub!(cmd_unsqueeze, "unsqueeze: decompression runs on the host");
+stub!(cmd_rootup, "rootup: ACC runs as root");
+stub!(cmd_switch, "switch: single-user ACC");
+stub!(cmd_adduser, "adduser: single-user ACC");
+stub!(cmd_deluser, "deluser: single-user ACC");
+stub!(cmd_both, "both: output redirection not implemented");
+
+fn cmd_pass(_: &[&str]) -> Result<String, &'static str> {
+    ok("pass: use 'pass <current> <new>' at the ACC prompt")
 }
 fn cmd_date(_: &[&str]) -> Result<String, &'static str> { ok("date: see clock syscall") }
 fn cmd_sleep(_: &[&str]) -> Result<String, &'static str> { ok("slept") }

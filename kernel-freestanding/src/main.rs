@@ -2016,6 +2016,16 @@ fn acc_feed(byte: u8, line: &mut alloc::string::String, authenticated: &mut bool
                     acc_draw("ACC>");
                     return;
                 }
+                if line.starts_with("pass ") {
+                    acc_draw(if crate::alpha_cmd::acc_change(line) {
+                        "password changed\r\n"
+                    } else {
+                        "password change failed: current password incorrect\r\n"
+                    });
+                    line.clear();
+                    acc_draw("ACC> ");
+                    return;
+                }
                 match crate::alpha_cmd::dispatch(line) {
                     Ok(out) => {
                         if !out.is_empty() {
