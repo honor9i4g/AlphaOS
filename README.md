@@ -536,4 +536,4 @@ AlphaOS is licensed under the GNU General Public License, version 3 (GPL-3.0).
 
 ## Acknowledgments
 
-This project was developed with assistance from GitHub Copilot, Leo Brave AI, GrexLab's Nemotron 3.5 super VL from Nvidia, OpenRouter's Nemotron 3.5 super VL from Nvidia, Cloudflare GPT OSS from OpenAI, Groq's GPT OSS from OpenAI, qwen 3.8 .
+This project was developed with assistance from GitHub Copilot, Leo Brave AI, GrexLab's Nemotron 3.5 super VL from Nvidia, OpenRouter's Nemotron 3.5 super VL from Nvidia, Cloudflare GPT OSS from OpenAI, Groq's GPT OSS from OpenAI, qwen 3.8, Opencodes Hy 4 flash free from Tencent AI .
