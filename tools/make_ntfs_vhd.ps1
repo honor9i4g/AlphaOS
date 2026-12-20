@@ -1,5 +1,5 @@
-# Builds alphaos-ntfs.img: one MBR disk with an active FAT ESP (bootloader,
-# kernel, Limine, ACC terminal in the kernel) and an NTFS root partition.
+# Builds alphaos-ntfs.img: a 192 MB MBR disk with a 32 MB active FAT ESP
+# (bootloader, kernel, Limine, ACC) and a 108 MB NTFS root partition.
 # The spare tail after the NTFS volume is reserved for the WAL.
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -17,12 +17,12 @@ $mk = @"
 set -e
 W=$unix
 rm -f `$W/disk.raw
-truncate -s 640M `$W/disk.raw
-printf 'label: dos\n2048,204800,0x0c,*\n206848,204800,0x07\n' | sfdisk `$W/disk.raw >/dev/null 2>&1
+truncate -s 192M `$W/disk.raw
+printf 'label: dos\n2048,65536,0x0c,*\n67584,221184,0x07\n' | sfdisk `$W/disk.raw >/dev/null 2>&1
 mformat -i `"`$W/disk.raw@@1048576`" -F -v ESP ::
 mmd -i `"`$W/disk.raw@@1048576`" ::/EFI ::/EFI/BOOT ::/boot
 mcopy -i `"`$W/disk.raw@@1048576`" -s `"`$W/esp/`"* ::/
-dd if=/mnt/c/Users/ITO-ICI-2/Downloads/AlphaOS/test_ntfs.img of=`$W/disk.raw bs=512 seek=206848 conv=notrunc status=none
+dd if=/mnt/c/Users/ITO-ICI-2/Downloads/AlphaOS/test_ntfs.img of=`$W/disk.raw bs=512 seek=67584 conv=notrunc status=none
 echo IMAGE_READY
 "@
 Set-Content "$work\make.sh" $mk
