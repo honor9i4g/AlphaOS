@@ -2164,8 +2164,16 @@ extern "C" fn kmain() -> ! {
     }
     input::set_foreground_target(Some(USER_INPUT_TARGET));
 
+    // ACC starts automatically at boot. The terminal is ready on COM1 and in
+    // the QEMU framebuffer while the remaining self-tests finish, and it is
+    // always auth-gated.
+    serial::init();
+    acc_draw("\r\n=== AlphaOS ACC Terminal ===\r\n");
+    acc_draw("ACC locked: send 'auth <token>' to unlock.\r\n");
+    let mut line = alloc::string::String::new();
+    let mut acc_authenticated = false;
+
     // M10 self-test: mount NTFS, then exercise WAL-backed write/read/delete.
-    // All output is text-only over the ACC serial console.
     match crate::ntfs::mount_read_write() {
         Ok(()) => ntfs_write_self_test(),
         Err(_) => serial::write("M10 NTFS mount failed\r\n"),
@@ -2178,15 +2186,7 @@ extern "C" fn kmain() -> ! {
     });
     m12_self_test();
 
-    // ACC terminal: the same session appears on COM1 and in the QEMU window
-    // through the framebuffer + PS/2 keyboard.
-    serial::init();
-    acc_draw("\r\n=== AlphaOS ACC Terminal ===\r\n");
-    // M12: the serial channel is reachable over TCP, so require a token.
-    acc_draw("ACC locked: send 'auth <token>' to unlock.\r\n");
-    let mut line = alloc::string::String::new();
-    let mut acc_authenticated = false;
-
+    // ACC input loop (started above, runs invisibly as the kernel's console).
     loop {
         if let Some(b) = serial::try_get_byte() {
             acc_feed(b, &mut line, &mut acc_authenticated);
