@@ -2194,7 +2194,7 @@ extern "C" fn kmain() -> ! {
         if let Some(event) = input::dequeue_for(USER_INPUT_TARGET) {
             // Function keys are ACC shortcuts (F1 help, F2 dir, F3 clear,
             // F4 services, F5 process list, F6 network, F7 filesystem info,
-            // F8 password help, F9 memory, F10 update, F11/F12 free slots).
+            // F8 password help, F9 memory, F10 update, F11 aliases, F12 sysinfo).
             if event.event_type == syscall::INPUT_EVENT_KEY
                 && event.value == syscall::KEY_EVENT_PRESS
             {
@@ -2209,6 +2209,8 @@ extern "C" fn kmain() -> ! {
                     c if c == syscall::KeyCode::F8 as u32 => Some("pass"),
                     c if c == syscall::KeyCode::F9 as u32 => Some("meminfo"),
                     c if c == syscall::KeyCode::F10 as u32 => Some("update"),
+                    c if c == syscall::KeyCode::F11 as u32 => Some("aliases"),
+                    c if c == syscall::KeyCode::F12 as u32 => Some("sysinfo"),
                     _ => None,
                 };
                 if let Some(command) = shortcut {
