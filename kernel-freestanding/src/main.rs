@@ -2192,6 +2192,36 @@ extern "C" fn kmain() -> ! {
             acc_feed(b, &mut line, &mut acc_authenticated);
         }
         if let Some(event) = input::dequeue_for(USER_INPUT_TARGET) {
+            // Function keys are ACC shortcuts (F1 help, F2 dir, F3 clear,
+            // F4 services, F5 process list, F6 network, F7 filesystem info,
+            // F8 password help, F9 memory, F10 update, F11/F12 free slots).
+            if event.event_type == syscall::INPUT_EVENT_KEY
+                && event.value == syscall::KEY_EVENT_PRESS
+            {
+                let shortcut = match event.code as u32 {
+                    c if c == syscall::KeyCode::F1 as u32 => Some("help"),
+                    c if c == syscall::KeyCode::F2 as u32 => Some("dir"),
+                    c if c == syscall::KeyCode::F3 as u32 => Some("wipe"),
+                    c if c == syscall::KeyCode::F4 as u32 => Some("svc"),
+                    c if c == syscall::KeyCode::F5 as u32 => Some("tasks"),
+                    c if c == syscall::KeyCode::F6 as u32 => Some("probe"),
+                    c if c == syscall::KeyCode::F7 as u32 => Some("freespace"),
+                    c if c == syscall::KeyCode::F8 as u32 => Some("pass"),
+                    c if c == syscall::KeyCode::F9 as u32 => Some("meminfo"),
+                    c if c == syscall::KeyCode::F10 as u32 => Some("update"),
+                    _ => None,
+                };
+                if let Some(command) = shortcut {
+                    if acc_authenticated {
+                        match crate::alpha_cmd::dispatch(command) {
+                            Ok(out) => acc_draw(&out),
+                            Err(e) => { acc_draw("ERR: "); acc_draw(e); }
+                        }
+                        acc_draw("\r\nACC> ");
+                    }
+                    continue;
+                }
+            }
             if let Some(ch) = keyboard::event_to_ascii(&event) {
                 acc_feed(ch, &mut line, &mut acc_authenticated);
             }
@@ -2610,6 +2640,7 @@ extern "C" fn kernel_run_loop() {
 }
 
 fn draw_irq_status(text: &str, y: usize) {
+    return; // kernel graphics hidden; ACC owns the framebuffer
     let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
     if console.is_null() {
         return;
@@ -2631,6 +2662,7 @@ fn draw_irq_status(text: &str, y: usize) {
 }
 
 fn draw_scheduler_test_status(passed: bool) {
+    return; // kernel graphics hidden; ACC owns the framebuffer
     let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
     if console.is_null() {
         return;
@@ -2659,6 +2691,7 @@ fn draw_scheduler_test_status(passed: bool) {
 }
 
 fn draw_preemption_test_status(passed: bool) {
+    return; // kernel graphics hidden; ACC owns the framebuffer
     let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
     if console.is_null() {
         return;
@@ -2687,6 +2720,7 @@ fn draw_preemption_test_status(passed: bool) {
 }
 
 fn draw_fpu_state_status(passed: bool) {
+    return; // kernel graphics hidden; ACC owns the framebuffer
     let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
     if console.is_null() {
         return;
@@ -2720,6 +2754,7 @@ fn draw_fpu_state_status(passed: bool) {
 }
 
 fn draw_user_fault_test_status(passed: bool) {
+    return; // kernel graphics hidden; ACC owns the framebuffer
     let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
     if console.is_null() {
         return;
@@ -2748,6 +2783,7 @@ fn draw_user_fault_test_status(passed: bool) {
 }
 
 fn draw_init_launcher_status(passed: bool) {
+    return; // kernel graphics hidden; ACC owns the framebuffer
     let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
     if console.is_null() {
         return;
@@ -2776,6 +2812,7 @@ fn draw_init_launcher_status(passed: bool) {
 }
 
 fn draw_process_lifecycle_status(passed: bool) {
+    return; // kernel graphics hidden; ACC owns the framebuffer
     let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
     if console.is_null() {
         return;
@@ -2804,6 +2841,7 @@ fn draw_process_lifecycle_status(passed: bool) {
 }
 
 fn draw_kernel_thread_status(passed: bool) {
+    return; // kernel graphics hidden; ACC owns the framebuffer
     let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
     if console.is_null() {
         return;
@@ -2832,6 +2870,7 @@ fn draw_kernel_thread_status(passed: bool) {
 }
 
 fn draw_kernel_thread_fpu_status(passed: bool) {
+    return; // kernel graphics hidden; ACC owns the framebuffer
     let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
     if console.is_null() {
         return;
@@ -2867,6 +2906,7 @@ fn draw_kernel_thread_fpu_status(passed: bool) {
 }
 
 fn draw_ipc_test_status(passed: bool) {
+    return; // kernel graphics hidden; ACC owns the framebuffer
     let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
     if console.is_null() {
         return;
@@ -2895,6 +2935,7 @@ fn draw_ipc_test_status(passed: bool) {
 }
 
 fn draw_memory_test_status(passed: bool) {
+    return; // kernel graphics hidden; ACC owns the framebuffer
     let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
     if console.is_null() {
         return;
@@ -2923,6 +2964,7 @@ fn draw_memory_test_status(passed: bool) {
 }
 
 fn draw_storage_test_status(exit_code: u64) {
+    return; // kernel graphics hidden; ACC owns the framebuffer
     let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
     if console.is_null() {
         return;
@@ -6020,9 +6062,6 @@ fn syscall_console_clear() -> syscall::SyscallResult {
     clear_screen(console.address, console.width, console.height, console.pitch, console.pixel_format);
     console.cursor_y = Console::TOP;
     console.cursor_x = Console::LEFT;
-    console.draw_header();
-    console.draw_prompt();
-    console.draw_caret();
     syscall::SyscallResult::success(0)
 }
 fn syscall_console_set_color(_fg: u64, _bg: u64) -> syscall::SyscallResult { syscall::SyscallResult::success(0) }
@@ -11105,9 +11144,7 @@ impl Console {
             cursor_y: Self::PROMPT_Y,
             cursor_x: Self::INPUT_X,
         };
-        console.draw_header();
-        console.draw_prompt();
-        console.draw_caret();
+        // Kernel internals are hidden: no header, no shell prompt, no caret.
         console
     }
 
