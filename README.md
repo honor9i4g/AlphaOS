@@ -433,10 +433,13 @@ bright `ACC>` prompt — the only graphics in the QEMU framebuffer.
 app (PE/ELF are flattened with objcopy; a PE still cannot use Win32 APIs).
 
 The ACC terminal supports letters, digits, Shift, Caps Lock, Backspace, Enter,
-hyphen and other punctuation. F1–F10 trigger `help`, `dir`, `wipe`, `svc`,
-`tasks`, `probe`, `freespace`, `pass`, `meminfo`, `update`, `aliases` (F11) and
-`sysinfo` (F12). Kernel status
-text is no longer drawn — only ACC appears in the QEMU framebuffer.
+hyphen and other punctuation. Typed characters stay on the current line, long
+lines wrap, and a full screen scrolls instead of overwriting earlier output.
+Use Up/Down to scroll back through the last 256 output lines; typing or running
+a command returns to the live bottom. F1–F10 trigger `help`, `dir`, `wipe`,
+`svc`, `tasks`, `probe`, `freespace`, `pass`, `meminfo`, `update`, `aliases`
+(F11) and `sysinfo` (F12). Kernel status text is no longer drawn — only ACC
+appears in the QEMU framebuffer.
 
 The ACC prompt is `ACC>`. Authentication is `auth <your password>` (sudo-like):
 the first successful auth on an NTFS-mounted system stores a SHA-256 hash of

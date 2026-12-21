@@ -1979,7 +1979,26 @@ fn ntfs_write_self_test() {
 }
 
 static ACC_ROW: AtomicU64 = AtomicU64::new(0);
+static ACC_COL: AtomicU64 = AtomicU64::new(0);
 static ACC_FRAME: AtomicBool = AtomicBool::new(false);
+
+const ACC_X: usize = 24;
+const ACC_Y: usize = 28;
+const ACC_LINE_H: usize = 20;
+const ACC_CHAR_W: usize = 16;
+const ACC_BG: (u8, u8, u8) = (0x10, 0x14, 0x1C);
+
+// Scrollback: committed output lines are kept in a ring so Up/Down can review
+// history without losing it when the screen fills.
+const ACC_HIST_CAP: usize = 256;
+const ACC_LINE_CAP: usize = 128;
+static mut ACC_HISTORY: [[u8; ACC_LINE_CAP]; ACC_HIST_CAP] = [[0; ACC_LINE_CAP]; ACC_HIST_CAP];
+static mut ACC_HIST_LEN: [usize; ACC_HIST_CAP] = [0; ACC_HIST_CAP];
+static ACC_HIST_HEAD: AtomicU64 = AtomicU64::new(0);
+static ACC_HIST_COUNT: AtomicU64 = AtomicU64::new(0);
+static ACC_SCROLL: AtomicU64 = AtomicU64::new(0);
+static mut ACC_CURLINE: [u8; ACC_LINE_CAP] = [0; ACC_LINE_CAP];
+static mut ACC_CURLEN: usize = 0;
 
 /// Custom 16x16 ACC font: scales the built-in 8x8 glyphs 2x and draws a panel
 /// frame so the terminal looks distinct from kernel text.
@@ -2068,68 +2087,382 @@ fn acc_frame(console: &Console) {
     ACC_FRAME.store(true, Ordering::Release);
 }
 
-/// ACC output is drawn in the QEMU framebuffer (and mirrored on serial). This
-/// is the only graphics the kernel exposes; kernel internals stay hidden and
-/// access is gated by the ACC auth token.
-fn acc_draw(text: &str) {
-    serial::write(text);
-    let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
-    if console.is_null() {
-        return;
-    }
-    let console = unsafe { &*console };
-    acc_frame(console);
-    for part in text.split('\n') {
-        if part.is_empty() {
-            continue;
-        }
-        let row = ACC_ROW.load(Ordering::Relaxed) as usize;
-        let row = if 28 + row.saturating_mul(20) + 18 >= console.height { 0 } else { row };
-        acc_text_2x(
-            console.address,
-            console.width,
-            console.height,
-            console.pitch,
-            console.pixel_format,
-            24,
-            28 + row.saturating_mul(20),
-            part,
-            0x60,
-            0xFF,
-            0x60,
-        );
-        ACC_ROW.store((row + 1) as u64, Ordering::Relaxed);
+/// Size of the ACC text grid (rows x columns) below the header band.
+fn acc_grid(console: &Console) -> (usize, usize) {
+    let rows = console
+        .height
+        .saturating_sub(ACC_Y + 18)
+        .saturating_div(ACC_LINE_H)
+        .max(1);
+    let cols = console
+        .width
+        .saturating_sub(ACC_X + 16)
+        .saturating_div(ACC_CHAR_W)
+        .max(1);
+    (rows, cols)
+}
+
+fn acc_console() -> Option<&'static Console> {
+    let ptr = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { &*ptr })
     }
 }
 
-fn acc_prompt() {
-    serial::write("ACC> ");
-    let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
-    if console.is_null() {
+/// Erase one character cell (used by Backspace).
+fn acc_clear_cell(console: &Console, col: usize, row: usize) {
+    let x = ACC_X + col.saturating_mul(ACC_CHAR_W);
+    let y = ACC_Y + row.saturating_mul(ACC_LINE_H);
+    for dy in 0..ACC_LINE_H {
+        for dx in 0..ACC_CHAR_W {
+            write_pixel(
+                console.address,
+                console.width,
+                console.height,
+                console.pitch,
+                console.pixel_format,
+                x + dx,
+                y + dy,
+                ACC_BG.0,
+                ACC_BG.1,
+                ACC_BG.2,
+            );
+        }
+    }
+}
+
+/// Scroll the ACC text area up one line and clear the bottom line. This keeps
+/// history visible instead of wrapping back to row zero and overwriting it.
+fn acc_scroll(console: &Console) {
+    let (rows, _) = acc_grid(console);
+    let top = ACC_Y;
+    let bottom = ACC_Y + rows.saturating_mul(ACC_LINE_H);
+    let shift = ACC_LINE_H;
+    if bottom <= top + shift {
         return;
     }
-    let console = unsafe { &*console };
-    let row = ACC_ROW.load(Ordering::Relaxed) as usize;
+    unsafe {
+        for y in top..(bottom - shift) {
+            let src = console.address.add((y + shift) * console.pitch);
+            let dst = console.address.add(y * console.pitch);
+            core::ptr::copy(src, dst, console.pitch);
+        }
+    }
+    for y in (bottom - shift)..bottom {
+        for x in 0..console.width {
+            write_pixel(
+                console.address,
+                console.width,
+                console.height,
+                console.pitch,
+                console.pixel_format,
+                x,
+                y,
+                ACC_BG.0,
+                ACC_BG.1,
+                ACC_BG.2,
+            );
+        }
+    }
+}
+
+// ---- scrollback history -------------------------------------------------
+fn acc_hist_count() -> usize {
+    ACC_HIST_COUNT.load(Ordering::Relaxed) as usize
+}
+
+fn acc_hist_push(line: &[u8]) {
+    unsafe {
+        let head = ACC_HIST_HEAD.load(Ordering::Relaxed) as usize;
+        let n = line.len().min(ACC_LINE_CAP);
+        ACC_HIST_LEN[head] = n;
+        ACC_HISTORY[head][..n].copy_from_slice(&line[..n]);
+        ACC_HIST_HEAD.store(((head + 1) % ACC_HIST_CAP) as u64, Ordering::Relaxed);
+        let count = acc_hist_count();
+        if count < ACC_HIST_CAP {
+            ACC_HIST_COUNT.store((count + 1) as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+/// `from_newest`: 0 = most recently committed line.
+fn acc_hist_get(from_newest: usize) -> Option<(usize, [u8; ACC_LINE_CAP])> {
+    let count = acc_hist_count();
+    if from_newest >= count {
+        return None;
+    }
+    let head = ACC_HIST_HEAD.load(Ordering::Relaxed) as usize;
+    let index = (head + ACC_HIST_CAP - 1 - from_newest) % ACC_HIST_CAP;
+    unsafe {
+        let mut buf = [0u8; ACC_LINE_CAP];
+        let len = ACC_HIST_LEN[index];
+        buf[..len].copy_from_slice(&ACC_HISTORY[index][..len]);
+        Some((len, buf))
+    }
+}
+
+fn acc_curline_push(byte: u8) {
+    unsafe {
+        if ACC_CURLEN < ACC_LINE_CAP {
+            ACC_CURLINE[ACC_CURLEN] = byte;
+            ACC_CURLEN += 1;
+        }
+    }
+}
+
+fn acc_curline_commit() {
+    unsafe {
+        let len = ACC_CURLEN;
+        acc_hist_push(&ACC_CURLINE[..len]);
+        ACC_CURLEN = 0;
+    }
+}
+
+fn acc_clear_row(console: &Console, row: usize) {
+    let y0 = ACC_Y + row.saturating_mul(ACC_LINE_H);
+    for y in y0..(y0 + ACC_LINE_H) {
+        for x in 0..console.width {
+            write_pixel(
+                console.address,
+                console.width,
+                console.height,
+                console.pitch,
+                console.pixel_format,
+                x,
+                y,
+                ACC_BG.0,
+                ACC_BG.1,
+                ACC_BG.2,
+            );
+        }
+    }
+}
+
+fn acc_draw_hist_line(console: &Console, row: usize, from_newest: usize) {
+    acc_clear_row(console, row);
+    if let Some((len, buf)) = acc_hist_get(from_newest) {
+        if len > 0 {
+            let text = core::str::from_utf8(&buf[..len]).unwrap_or("");
+            acc_text_2x(
+                console.address,
+                console.width,
+                console.height,
+                console.pitch,
+                console.pixel_format,
+                ACC_X,
+                ACC_Y + row.saturating_mul(ACC_LINE_H),
+                text,
+                0x60,
+                0xFF,
+                0x60,
+            );
+        }
+    }
+}
+
+fn acc_shift_down(console: &Console) {
+    let (rows, _) = acc_grid(console);
+    let top = ACC_Y;
+    let bottom = ACC_Y + rows.saturating_mul(ACC_LINE_H);
+    if bottom <= top + ACC_LINE_H {
+        return;
+    }
+    unsafe {
+        for y in (top..(bottom - ACC_LINE_H)).rev() {
+            let src = console.address.add(y * console.pitch);
+            let dst = console.address.add((y + ACC_LINE_H) * console.pitch);
+            core::ptr::copy(src, dst, console.pitch);
+        }
+    }
+}
+
+fn acc_redraw_all(console: &Console) {
+    let (rows, _) = acc_grid(console);
+    let count = acc_hist_count();
+    for row in 0..rows {
+        acc_draw_hist_line(console, row, count.saturating_sub(rows - row));
+    }
+}
+
+/// Return to the live bottom of the scrollback when new output arrives.
+fn acc_ensure_live(console: &Console) {
+    if ACC_SCROLL.load(Ordering::Relaxed) != 0 {
+        ACC_SCROLL.store(0, Ordering::Relaxed);
+        acc_redraw_all(console);
+    }
+}
+
+/// Up arrow: show older output, shifting the framebuffer down one line.
+pub fn acc_scroll_up() {
+    let Some(console) = acc_console() else {
+        return;
+    };
+    let (rows, _) = acc_grid(console);
+    let count = acc_hist_count();
+    if rows == 0 || count == 0 {
+        return;
+    }
+    let scroll = ACC_SCROLL.load(Ordering::Relaxed) as usize;
+    let max = count.saturating_sub(1).min(rows.saturating_sub(1));
+    if scroll >= max {
+        return;
+    }
+    let new_scroll = scroll + 1;
+    ACC_SCROLL.store(new_scroll as u64, Ordering::Relaxed);
+    acc_shift_down(console);
+    let top_from_newest = count.saturating_sub(rows + new_scroll);
+    acc_draw_hist_line(console, 0, top_from_newest);
+}
+
+/// Down arrow: move toward the live bottom, shifting the framebuffer up.
+pub fn acc_scroll_down() {
+    let Some(console) = acc_console() else {
+        return;
+    };
+    let scroll = ACC_SCROLL.load(Ordering::Relaxed) as usize;
+    if scroll == 0 {
+        return;
+    }
+    let new_scroll = scroll - 1;
+    ACC_SCROLL.store(new_scroll as u64, Ordering::Relaxed);
+    let (rows, _) = acc_grid(console);
+    unsafe {
+        let top = ACC_Y;
+        let bottom = ACC_Y + rows.saturating_mul(ACC_LINE_H);
+        for y in top..(bottom.saturating_sub(ACC_LINE_H)) {
+            let src = console.address.add((y + ACC_LINE_H) * console.pitch);
+            let dst = console.address.add(y * console.pitch);
+            core::ptr::copy(src, dst, console.pitch);
+        }
+    }
+    let count = acc_hist_count();
+    let bottom_from_newest = count.saturating_sub(1 + new_scroll);
+    acc_draw_hist_line(console, rows.saturating_sub(1), bottom_from_newest);
+}
+
+fn acc_newline(console: &Console) {
+    acc_curline_commit();
+    let (rows, _) = acc_grid(console);
+    let mut row = (ACC_ROW.load(Ordering::Relaxed) as usize).saturating_add(1);
+    if row >= rows {
+        acc_scroll(console);
+        row = rows - 1;
+    }
+    ACC_ROW.store(row as u64, Ordering::Relaxed);
+    ACC_COL.store(0, Ordering::Relaxed);
+}
+
+/// Place one printable character at the cursor and advance it. Long lines wrap
+/// to the next row; a full screen scrolls instead of overwriting the header.
+fn acc_putc(console: &Console, byte: u8) {
+    let (_, cols) = acc_grid(console);
+    let mut row = ACC_ROW.load(Ordering::Relaxed) as usize;
+    let mut col = ACC_COL.load(Ordering::Relaxed) as usize;
+    if col >= cols {
+        acc_newline(console);
+        row = ACC_ROW.load(Ordering::Relaxed) as usize;
+        col = ACC_COL.load(Ordering::Relaxed) as usize;
+    }
+    acc_curline_push(byte);
+    let glyph = core::str::from_utf8(core::slice::from_ref(&byte)).unwrap_or("?");
     acc_text_2x(
         console.address,
         console.width,
         console.height,
         console.pitch,
         console.pixel_format,
-        24,
-        28 + row.saturating_mul(20),
-        "ACC>",
+        ACC_X + col.saturating_mul(ACC_CHAR_W),
+        ACC_Y + row.saturating_mul(ACC_LINE_H),
+        glyph,
+        0x60,
+        0xFF,
+        0x60,
+    );
+    ACC_COL.store((col + 1) as u64, Ordering::Relaxed);
+}
+
+/// ACC output is drawn in the QEMU framebuffer (and mirrored on serial). This
+/// is the only graphics the kernel exposes; kernel internals stay hidden and
+/// access is gated by the ACC auth token.
+fn acc_draw(text: &str) {
+    serial::write(text);
+    let Some(console) = acc_console() else {
+        return;
+    };
+    acc_frame(console);
+    acc_ensure_live(console);
+    for byte in text.bytes() {
+        match byte {
+            b'\n' => acc_newline(console),
+            b'\r' => ACC_COL.store(0, Ordering::Relaxed),
+            32..=126 => acc_putc(console, byte),
+            _ => {}
+        }
+    }
+}
+
+fn acc_prompt() {
+    serial::write("ACC> ");
+    let Some(console) = acc_console() else {
+        return;
+    };
+    acc_frame(console);
+    acc_ensure_live(console);
+    let (_, cols) = acc_grid(console);
+    if ACC_COL.load(Ordering::Relaxed) as usize + 5 > cols {
+        acc_newline(console);
+    }
+    let row = ACC_ROW.load(Ordering::Relaxed) as usize;
+    let col = ACC_COL.load(Ordering::Relaxed) as usize;
+    acc_text_2x(
+        console.address,
+        console.width,
+        console.height,
+        console.pitch,
+        console.pixel_format,
+        ACC_X + col.saturating_mul(ACC_CHAR_W),
+        ACC_Y + row.saturating_mul(ACC_LINE_H),
+        "ACC> ",
         0xFF,
         0xFF,
         0x80,
     );
-    ACC_ROW.store((row + 1) as u64, Ordering::Relaxed);
+    ACC_COL.store((col + 5) as u64, Ordering::Relaxed);
+}
+
+fn acc_backspace() {
+    let Some(console) = acc_console() else {
+        return;
+    };
+    let (_, cols) = acc_grid(console);
+    let mut row = ACC_ROW.load(Ordering::Relaxed) as usize;
+    let mut col = ACC_COL.load(Ordering::Relaxed) as usize;
+    if col == 0 {
+        if row == 0 {
+            return;
+        }
+        row -= 1;
+        col = cols.saturating_sub(1);
+        ACC_ROW.store(row as u64, Ordering::Relaxed);
+    }
+    col -= 1;
+    ACC_COL.store(col as u64, Ordering::Relaxed);
+    acc_clear_cell(console, col, row);
 }
 
 fn acc_feed(byte: u8, line: &mut alloc::string::String, authenticated: &mut bool) {
     match byte {
-        8 | 127 => { line.pop(); }
+        8 | 127 => {
+            if line.pop().is_some() {
+                acc_backspace();
+            }
+        }
         10 | 13 => {
+            if let Some(console) = acc_console() {
+                acc_newline(console);
+            }
             if !line.is_empty() {
                 if !*authenticated {
                     if crate::alpha_cmd::acc_auth(line) {
@@ -2324,6 +2657,23 @@ extern "C" fn kmain() -> ! {
             acc_feed(b, &mut line, &mut acc_authenticated);
         }
         if let Some(event) = input::dequeue_for(USER_INPUT_TARGET) {
+            // Up/Down scroll through ACC output history.
+            if event.event_type == syscall::INPUT_EVENT_KEY
+                && (event.value == syscall::KEY_EVENT_PRESS
+                    || event.value == syscall::KEY_EVENT_REPEAT)
+            {
+                match event.code as u32 {
+                    c if c == syscall::KeyCode::Up as u32 => {
+                        acc_scroll_up();
+                        continue;
+                    }
+                    c if c == syscall::KeyCode::Down as u32 => {
+                        acc_scroll_down();
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             // Function keys are ACC shortcuts (F1 help, F2 dir, F3 clear,
             // F4 services, F5 process list, F6 network, F7 filesystem info,
             // F8 password help, F9 memory, F10 update, F11 aliases, F12 sysinfo).
