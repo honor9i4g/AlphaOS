@@ -2316,6 +2316,7 @@ extern "C" fn kmain() -> ! {
     m12_self_test();
 
     // ACC input loop (started above, runs invisibly as the kernel's console).
+    acc_prompt();
     loop {
         if let Some(b) = serial::try_get_byte() {
             acc_feed(b, &mut line, &mut acc_authenticated);
