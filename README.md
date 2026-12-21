@@ -385,6 +385,14 @@ qemu-system-x86_64.exe -machine pc -smp 4 -m 512 -display none -drive if=pflash,
 Verified: NTFS mount, WAL write/read, hibernation refusal and two-boot
 persistence all pass from this single image.
 
+## PE inspection (read-only)
+
+`tools/pe_inspect.ps1 <file>` prints PE metadata — headers, section table,
+imported DLLs and export names — without extracting or embedding any code.
+Proprietary binaries such as `ntoskrnl.exe` are gitignored and must not be added
+to this repository. AlphaOS does not implement the Windows NT syscall ABI; its
+500 ABI IDs are its own interface.
+
 ## M13 release stability (complete)
 
 Supported/verified matrix (this host, not a general hardware claim):
