@@ -385,6 +385,15 @@ qemu-system-x86_64.exe -machine pc -smp 4 -m 512 -display none -drive if=pflash,
 Verified: NTFS mount, WAL write/read, hibernation refusal and two-boot
 persistence all pass from this single image.
 
+## MSD system root
+
+The main storage device has a protected system tree at
+`/msd/alphaOS/Root` (the `msd:` device name is fixed after the colon). The
+kernel seeds this tree once at boot with `system.mf`, then rejects every
+userspace mutation under it with `EROFS` — nobody can change the system root.
+The ACC command `msd` shows the protected path. Boot self-test reports
+`M10 MSD root protection: PASS`.
+
 ## PE inspection (read-only)
 
 `tools/pe_inspect.ps1 <file>` prints PE metadata — headers, section table,

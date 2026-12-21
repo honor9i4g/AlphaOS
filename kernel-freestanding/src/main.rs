@@ -1963,6 +1963,19 @@ fn ntfs_write_self_test() {
             });
         }
     }
+
+    // MSD protected root: userspace writes must be refused.
+    let locked = crate::ntfs::write_at(
+        "/msd/alphaOS/Root/system.mf",
+        0,
+        b"tamper",
+    )
+    .is_err();
+    serial::write(if locked {
+        "M10 MSD root protection: PASS\r\n"
+    } else {
+        "M10 MSD root protection: FAIL\r\n"
+    });
 }
 
 static ACC_ROW: AtomicU64 = AtomicU64::new(0);
@@ -2288,7 +2301,10 @@ extern "C" fn kmain() -> ! {
 
     // M10 self-test: mount NTFS, then exercise WAL-backed write/read/delete.
     match crate::ntfs::mount_read_write() {
-        Ok(()) => ntfs_write_self_test(),
+        Ok(()) => {
+            crate::ntfs::seed_msd_root();
+            ntfs_write_self_test();
+        }
         Err(_) => serial::write("M10 NTFS mount failed\r\n"),
     }
 

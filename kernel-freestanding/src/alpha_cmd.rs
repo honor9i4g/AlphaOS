@@ -66,6 +66,7 @@ pub static COMMANDS: &[Command] = &[
     Command { name: "bind", alias: "bd", help: "bind a name to a copy of a file", handler: cmd_bind },
     Command { name: "compare", alias: "cm", help: "compare two files", handler: cmd_compare },
     Command { name: "pass", alias: "psw", help: "change password: pass <current> <new>", handler: cmd_pass },
+    Command { name: "msd", alias: "ms", help: "show protected main-storage root", handler: cmd_msd },
     Command { name: "list", alias: "lt", help: "list files", handler: cmd_ls },
     Command { name: "goto", alias: "gt", help: "change directory", handler: cmd_cd },
     Command { name: "where", alias: "we", help: "print directory", handler: cmd_pwd },
@@ -598,6 +599,9 @@ stub!(cmd_both, "both: output redirection not implemented");
 
 fn cmd_pass(_: &[&str]) -> Result<String, &'static str> {
     ok("pass: use 'pass <current> <new>' at the ACC prompt")
+}
+fn cmd_msd(_: &[&str]) -> Result<String, &'static str> {
+    ok("MSD root: /msd/alphaOS/Root (read-only; cannot be changed)")
 }
 fn cmd_date(_: &[&str]) -> Result<String, &'static str> { ok("date: see clock syscall") }
 fn cmd_sleep(_: &[&str]) -> Result<String, &'static str> { ok("slept") }

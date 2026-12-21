@@ -18,6 +18,22 @@ const SECTOR_SIZE: usize = 512;
 const MAX_CLUSTER_SIZE: usize = 64 * 1024;
 const MAX_METADATA_RECORD_SIZE: usize = 64 * 1024;
 
+/// Protected system subtree on the main storage device (MSD). Everything at
+/// or below this path is immutable to userspace; only the kernel may seed it.
+pub const MSD_ROOT: &str = "/msd/alphaOS/Root";
+fn protected_path(path: &str) -> bool {
+    path == MSD_ROOT || path.starts_with("/msd/alphaOS/Root/")
+}
+
+/// Kernel-only bypass used once to seed the protected system subtree.
+static MSD_SEEDING: AtomicBool = AtomicBool::new(false);
+fn mutation_guard(path: &str) -> viva_uefi_ntfs::Result<()> {
+    if protected_path(path) && !MSD_SEEDING.load(Ordering::Acquire) {
+        return Err(NtfsError::ReadOnly);
+    }
+    Ok(())
+}
+
 // WAL region lives in unallocated space immediately after the NTFS volume.
 // The location is derived from the discovered partition at mount time; a
 // Windows partition typically starts at LBA 2048, so a fixed LBA would overlap
@@ -656,6 +672,7 @@ pub fn write_at(
     offset: u64,
     data: &[u8],
 ) -> viva_uefi_ntfs::Result<usize> {
+    mutation_guard(path)?;
     let txn = wal_begin().map_err(|_| NtfsError::IoError)?;
     WAL_TXN.store(txn, Ordering::Release);
 
@@ -677,6 +694,7 @@ pub fn write_at(
 
 /// Create a new file at the given path (journaled).
 pub fn create_file(path: &str) -> viva_uefi_ntfs::Result<()> {
+    mutation_guard(path)?;
     let txn = wal_begin().map_err(|_| NtfsError::IoError)?;
     WAL_TXN.store(txn, Ordering::Release);
     let result = with_volume(|volume| {
@@ -693,6 +711,7 @@ pub fn create_file(path: &str) -> viva_uefi_ntfs::Result<()> {
 
 /// Delete a file at the given path (journaled).
 pub fn delete_file(path: &str) -> viva_uefi_ntfs::Result<()> {
+    mutation_guard(path)?;
     let txn = wal_begin().map_err(|_| NtfsError::IoError)?;
     WAL_TXN.store(txn, Ordering::Release);
     let result = with_volume(|volume| volume.remove_file(path));
@@ -708,6 +727,8 @@ pub fn delete_file(path: &str) -> viva_uefi_ntfs::Result<()> {
 /// Uses the backend rename so the $FILE_NAME attribute and both directory
 /// indexes are updated (the old code created an empty file and lost data).
 pub fn rename_file(old_path: &str, new_path: &str) -> viva_uefi_ntfs::Result<()> {
+    mutation_guard(old_path)?;
+    mutation_guard(new_path)?;
     let txn = wal_begin().map_err(|_| NtfsError::IoError)?;
     WAL_TXN.store(txn, Ordering::Release);
     let result = with_volume(|volume| volume.rename(old_path, new_path));
@@ -721,6 +742,7 @@ pub fn rename_file(old_path: &str, new_path: &str) -> viva_uefi_ntfs::Result<()>
 
 /// Truncate a file to `size` bytes (journaled).
 pub fn truncate_file(path: &str, size: u64) -> viva_uefi_ntfs::Result<()> {
+    mutation_guard(path)?;
     let txn = wal_begin().map_err(|_| NtfsError::IoError)?;
     WAL_TXN.store(txn, Ordering::Release);
     let result = with_volume(|volume| {
@@ -740,6 +762,7 @@ pub fn truncate_file(path: &str, size: u64) -> viva_uefi_ntfs::Result<()> {
 
 /// Create a directory (journaled).
 pub fn create_dir(path: &str) -> viva_uefi_ntfs::Result<()> {
+    mutation_guard(path)?;
     let txn = wal_begin().map_err(|_| NtfsError::IoError)?;
     WAL_TXN.store(txn, Ordering::Release);
     let result = with_volume(|volume| {
@@ -756,6 +779,7 @@ pub fn create_dir(path: &str) -> viva_uefi_ntfs::Result<()> {
 
 /// Remove a directory (journaled).
 pub fn remove_dir(path: &str) -> viva_uefi_ntfs::Result<()> {
+    mutation_guard(path)?;
     let txn = wal_begin().map_err(|_| NtfsError::IoError)?;
     WAL_TXN.store(txn, Ordering::Release);
     let result = with_volume(|volume| volume.remove_dir(path));
@@ -766,6 +790,21 @@ pub fn remove_dir(path: &str) -> viva_uefi_ntfs::Result<()> {
     result
 }
 
+
+/// Seed the protected MSD system tree once at boot. After this, userspace
+/// mutations anywhere under `/msd/alphaOS/Root` are rejected with EROFS.
+pub fn seed_msd_root() {
+    if metadata(MSD_ROOT).is_ok() {
+        return;
+    }
+    MSD_SEEDING.store(true, Ordering::Release);
+    let _ = create_dir("/msd");
+    let _ = create_dir("/msd/alphaOS");
+    let _ = create_dir(MSD_ROOT);
+    let manifest = b"AlphaOS MSD root\nkernel: /boot/alphaos-kernel\nbootloader: EFI/BOOT/BOOTX64.EFI\nacc: in-kernel ACC terminal\n";
+    let _ = write_at("/msd/alphaOS/Root/system.mf", 0, manifest);
+    MSD_SEEDING.store(false, Ordering::Release);
+}
 
 /// Ensure the journal writer is initialized for this volume.
 fn ensure_journal_writer(
