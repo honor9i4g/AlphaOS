@@ -9,6 +9,8 @@
 //! has a prototype entry path; this ABI does not imply that every service is
 //! implemented or that a general application runtime exists.
 
+pub mod wincompat;
+
 pub const SYSCALL_ABI_MAJOR: u16 = 1;
 pub const SYSCALL_ABI_MINOR: u16 = 4;
 pub const SYSCALL_COUNT: usize = 500;

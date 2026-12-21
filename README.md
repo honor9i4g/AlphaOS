@@ -393,6 +393,11 @@ Proprietary binaries such as `ntoskrnl.exe` are gitignored and must not be added
 to this repository. AlphaOS does not implement the Windows NT syscall ABI; its
 500 ABI IDs are its own interface.
 
+`syscall-abi/src/wincompat.rs` is a **custom-named compatibility surface**:
+`AosOpen`, `AosRead`, `AosFileWrite`, `AosHeapAlloc`, `AosExit`, etc. map to the
+existing AlphaOS IDs. It is for programs compiled against these names — it does
+not emulate Win32/ntdll, and arbitrary Windows EXEs still cannot run.
+
 ## M13 release stability (complete)
 
 Supported/verified matrix (this host, not a general hardware claim):
