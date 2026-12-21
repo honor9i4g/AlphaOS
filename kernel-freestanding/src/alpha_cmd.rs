@@ -157,7 +157,12 @@ fn ntfs_ready() -> Result<(), &'static str> {
 fn path_arg<'a>(a: &'a [&str]) -> Result<&'a str, &'static str> {
     a.first().copied().ok_or("missing path")
 }
-fn ntfs_err(_: viva_uefi_ntfs::NtfsError) -> &'static str { "NTFS operation failed" }
+fn ntfs_err(e: viva_uefi_ntfs::NtfsError) -> &'static str {
+    match e {
+        viva_uefi_ntfs::NtfsError::ReadOnly => "EROFS: protected system path",
+        _ => "NTFS operation failed",
+    }
+}
 
 pub fn dispatch(line: &str) -> Result<String, &'static str> {
     let trimmed = line.trim();
@@ -166,7 +171,7 @@ pub fn dispatch(line: &str) -> Result<String, &'static str> {
     let key = parts[0];
     for cmd in COMMANDS {
         if key == cmd.name || key == cmd.alias {
-            return (cmd.handler)(&parts);
+            return (cmd.handler)(&parts[1..]);
         }
     }
     Err("unknown command (try 'help')")
@@ -187,7 +192,7 @@ fn cmd_help(_: &[&str]) -> Result<String, &'static str> {
 }
 fn cmd_version(_: &[&str]) -> Result<String, &'static str> { ok("AlphaOS 0.3.0") }
 fn cmd_uptime(_: &[&str]) -> Result<String, &'static str> { ok("uptime: see ticks") }
-fn cmd_echo(a: &[&str]) -> Result<String, &'static str> { Ok(args(a).join(" ")) }
+fn cmd_echo(a: &[&str]) -> Result<String, &'static str> { Ok(a.join(" ")) }
 fn cmd_clear(_: &[&str]) -> Result<String, &'static str> { ok("") }
 fn cmd_pwd(_: &[&str]) -> Result<String, &'static str> { ok("/") }
 fn cmd_cd(_: &[&str]) -> Result<String, &'static str> { ok("cwd unchanged") }
@@ -620,12 +625,12 @@ fn cmd_debug(_: &[&str]) -> Result<String, &'static str> { ok("debug: see KDebug
 fn cmd_log(_: &[&str]) -> Result<String, &'static str> { ok("log: see KDebugLogRead") }
 fn cmd_hex(_: &[&str]) -> Result<String, &'static str> { ok("hex: use debug") }
 fn cmd_calc(a: &[&str]) -> Result<String, &'static str> {
-    let nums: alloc::vec::Vec<i64> = args(a).iter().filter_map(|s| s.parse().ok()).collect();
+    let nums: alloc::vec::Vec<i64> = a.iter().filter_map(|s| s.parse().ok()).collect();
     let sum: i64 = nums.iter().sum();
     Ok(crate::ntfs::u64_to_string(sum as u64))
 }
 fn cmd_seq(_: &[&str]) -> Result<String, &'static str> { ok("1 2 3") }
-fn cmd_yes(a: &[&str]) -> Result<String, &'static str> { Ok(args(a).join(" ")) }
+fn cmd_yes(a: &[&str]) -> Result<String, &'static str> { Ok(a.join(" ")) }
 fn cmd_true(_: &[&str]) -> Result<String, &'static str> { ok("0") }
 fn cmd_false(_: &[&str]) -> Result<String, &'static str> { Err("1") }
 fn cmd_history(_: &[&str]) -> Result<String, &'static str> { ok("history: empty") }
