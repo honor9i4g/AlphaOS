@@ -358,7 +358,10 @@ pub fn initialize(
         initialize_idt();
         remap_pic();
         initialize_pit();
-        outb(0x21, 0xFE);
+        // Unmask IRQ0 (timer) and IRQ1 (PS/2 keyboard). The keyboard IRQ is
+        // required for ACC terminal input; leaving it masked makes typing a
+        // no-op even though the PS/2 controller initialized successfully.
+        outb(0x21, 0xFC);
         outb(0xA1, 0xFF);
     }
 }
@@ -478,6 +481,15 @@ pub fn enable_keyboard_irq() {
     unsafe {
         let current_mask = inb(0x21);
         outb(0x21, current_mask & !0x02);
+    }
+}
+
+/// Enable maskable interrupts globally (set IF). The bootloader enters the
+/// kernel with IF cleared, so without this no IRQ — including keyboard IRQ1 —
+/// can ever be delivered while the kernel is running.
+pub fn enable_interrupts() {
+    unsafe {
+        asm!("sti", options(nomem, nostack, preserves_flags));
     }
 }
 

@@ -22,7 +22,18 @@ const MAX_METADATA_RECORD_SIZE: usize = 64 * 1024;
 /// or below this path is immutable to userspace; only the kernel may seed it.
 pub const MSD_ROOT: &str = "/msd/alphaOS/Root";
 fn protected_path(path: &str) -> bool {
-    path == MSD_ROOT || path.starts_with("/msd/alphaOS/Root/")
+    // NTFS path lookup is case-insensitive, so the guard must be too: a
+    // differently-cased spelling (e.g. /msd/alphaos/root) must not bypass it.
+    const PREFIX: &[u8] = b"/msd/alphaos/root";
+    let bytes = path.as_bytes();
+    if bytes.len() < PREFIX.len() {
+        return false;
+    }
+    let prefix_matches = bytes[..PREFIX.len()]
+        .iter()
+        .zip(PREFIX.iter())
+        .all(|(a, b)| a.eq_ignore_ascii_case(b));
+    prefix_matches && (bytes.len() == PREFIX.len() || bytes[PREFIX.len()] == b'/')
 }
 
 /// Kernel-only bypass used once to seed the protected system subtree.

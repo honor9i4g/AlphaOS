@@ -2289,12 +2289,14 @@ extern "C" fn kmain() -> ! {
         halt();
     }
     input::set_foreground_target(Some(USER_INPUT_TARGET));
+    interrupts::enable_interrupts();
 
     // ACC starts automatically at boot. The terminal is ready on COM1 and in
     // the QEMU framebuffer while the remaining self-tests finish, and it is
     // always auth-gated.
     serial::init();
     acc_draw("\r\n=== AlphaOS ACC Terminal ===\r\n");
+    acc_draw("Loading ACC - starting services...\r\n");
     acc_draw("ACC locked: send 'auth <token>' to unlock.\r\n");
     let mut line = alloc::string::String::new();
     let mut acc_authenticated = false;
