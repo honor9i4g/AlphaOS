@@ -30,7 +30,7 @@ use crate::ntfs::read_at;
 
 use alphaos_syscall_abi as syscall;
 use core::arch::{asm, global_asm};
-use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use linked_list_allocator::LockedHeap;
 use limine::BaseRevision;
 use limine::framebuffer::MemoryModel;
@@ -1966,6 +1966,94 @@ fn ntfs_write_self_test() {
 }
 
 static ACC_ROW: AtomicU64 = AtomicU64::new(0);
+static ACC_FRAME: AtomicBool = AtomicBool::new(false);
+
+/// Custom 16x16 ACC font: scales the built-in 8x8 glyphs 2x and draws a panel
+/// frame so the terminal looks distinct from kernel text.
+fn acc_text_2x(
+    address: *mut u8,
+    width: usize,
+    height: usize,
+    pitch: usize,
+    format: PixelFormat,
+    x: usize,
+    y: usize,
+    text: &str,
+    red: u8,
+    green: u8,
+    blue: u8,
+) {
+    for (index, byte) in text.bytes().enumerate() {
+        if !(32..=126).contains(&byte) {
+            continue;
+        }
+        let glyph = &font::FONT8X8[((byte - 32) as usize) * 8..((byte - 32) as usize) * 8 + 8];
+        let origin = x.saturating_add(index.saturating_mul(16));
+        for (row, bits) in glyph.iter().enumerate() {
+            for column in 0..8 {
+                if bits & (0x80 >> column) == 0 {
+                    continue;
+                }
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        write_pixel(
+                            address,
+                            width,
+                            height,
+                            pitch,
+                            format,
+                            origin + column * 2 + dx,
+                            y + row * 2 + dy,
+                            red,
+                            green,
+                            blue,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn acc_frame(console: &Console) {
+    if ACC_FRAME.load(Ordering::Acquire) {
+        return;
+    }
+    // Header band + separator in ACC green.
+    for y in 4..12 {
+        for x in 16..console.width.saturating_sub(16) {
+            write_pixel(
+                console.address,
+                console.width,
+                console.height,
+                console.pitch,
+                console.pixel_format,
+                x,
+                y,
+                0x20,
+                0x50,
+                0x20,
+            );
+        }
+    }
+    for y in 18..20 {
+        for x in 16..console.width.saturating_sub(16) {
+            write_pixel(
+                console.address,
+                console.width,
+                console.height,
+                console.pitch,
+                console.pixel_format,
+                x,
+                y,
+                0x40,
+                0xC0,
+                0x40,
+            );
+        }
+    }
+    ACC_FRAME.store(true, Ordering::Release);
+}
 
 /// ACC output is drawn in the QEMU framebuffer (and mirrored on serial). This
 /// is the only graphics the kernel exposes; kernel internals stay hidden and
@@ -1977,27 +2065,52 @@ fn acc_draw(text: &str) {
         return;
     }
     let console = unsafe { &*console };
+    acc_frame(console);
     for part in text.split('\n') {
         if part.is_empty() {
             continue;
         }
         let row = ACC_ROW.load(Ordering::Relaxed) as usize;
-        let row = if 24 + row.saturating_mul(16) + 16 >= console.height { 0 } else { row };
-        draw_text(
+        let row = if 28 + row.saturating_mul(20) + 18 >= console.height { 0 } else { row };
+        acc_text_2x(
             console.address,
             console.width,
             console.height,
             console.pitch,
             console.pixel_format,
             24,
-            24 + row.saturating_mul(16),
+            28 + row.saturating_mul(20),
             part,
-            0x40,
+            0x60,
             0xFF,
-            0x40,
+            0x60,
         );
         ACC_ROW.store((row + 1) as u64, Ordering::Relaxed);
     }
+}
+
+fn acc_prompt() {
+    serial::write("ACC> ");
+    let console = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
+    if console.is_null() {
+        return;
+    }
+    let console = unsafe { &*console };
+    let row = ACC_ROW.load(Ordering::Relaxed) as usize;
+    acc_text_2x(
+        console.address,
+        console.width,
+        console.height,
+        console.pitch,
+        console.pixel_format,
+        24,
+        28 + row.saturating_mul(20),
+        "ACC>",
+        0xFF,
+        0xFF,
+        0x80,
+    );
+    ACC_ROW.store((row + 1) as u64, Ordering::Relaxed);
 }
 
 fn acc_feed(byte: u8, line: &mut alloc::string::String, authenticated: &mut bool) {
@@ -2013,7 +2126,7 @@ fn acc_feed(byte: u8, line: &mut alloc::string::String, authenticated: &mut bool
                         acc_draw("ACC locked: authentication failed\r\n");
                     }
                     line.clear();
-                    acc_draw("ACC>");
+                    acc_prompt();
                     return;
                 }
                 if line.starts_with("pass ") {
@@ -2023,7 +2136,7 @@ fn acc_feed(byte: u8, line: &mut alloc::string::String, authenticated: &mut bool
                         "password change failed: current password incorrect\r\n"
                     });
                     line.clear();
-                    acc_draw("ACC> ");
+                    acc_prompt();
                     return;
                 }
                 match crate::alpha_cmd::dispatch(line) {
@@ -2041,7 +2154,7 @@ fn acc_feed(byte: u8, line: &mut alloc::string::String, authenticated: &mut bool
                 }
                 line.clear();
             }
-            acc_draw("ACC>");
+            acc_prompt();
         }
         32..=126 => {
             line.push(byte as char);
