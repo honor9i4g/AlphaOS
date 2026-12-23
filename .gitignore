@@ -1,5 +1,6 @@
 (.gitignore)
-RELEASE-0.2.0.md
+RELEASE-0.3.0.md
+release-assets/
 
 codex.md
 _tmp_build.py
