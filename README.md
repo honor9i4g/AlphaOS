@@ -7,30 +7,26 @@ without losing the existing QEMU-testable shell.
 
 ## Current status
 
-- **UEFI path**: custom UEFI boot manager, framebuffer text console, PS/2
-  keyboard shell, and basic shell commands.
-- **Freestanding kernel path**: Limine-bootable prototype with syscall ABI,
-  ring-3/syscall entry, RAMFS, input/framebuffer console, ELF64 loader, and
-  M1 app-execution foundations (spawn/exec/wait/exit-to-kernel resume path),
-  the M6 boot init and userspace launcher, and M7 cooperative kernel-thread
-  foundations plus M8 message-channel and semaphore primitives and M9 heap
-  allocation tracking and virtual-memory map/unmap operations, plus
-  experimental primary-channel ATA PIO detection and read-only NTFS access.
-- **Not yet a full app-capable OS**: running Paint/Calculator-style or
-  third-party apps smoothly still requires major layers: preemptive and
-  user-managed threads, SMP scheduling, userspace libc/SDK/toolchain,
-  persistent filesystem/storage drivers, richer
-  device/input/graphics drivers, windowing/compositor/UI toolkit, IPC/services,
-  packaging, and security hardening. M3 provides private process address spaces
-  and M4 adds timer-driven process preemption.
-- **Runtime status**: M0 is boot-verified in QEMU: Limine loads the static
-  freestanding ELF and the kernel reaches its framebuffer console. QEMU
-  self-tests verify M3 private mappings/cooperative switching, M4 preemptive
-  ring-3 switching, M5 user-fault isolation, M6 init launching a userspace ELF,
-  M7 process lifecycle and cooperative kernel-thread switching, and M8 IPC
-  channel/semaphore behavior, M9 heap/page lifecycle checks, and a preliminary
-  M10 read-only NTFS mount in QEMU; an interactive shell and a stable OS are
-  still outstanding.
+- **QEMU is the only OS runtime.** WSL/Windows is only the build/test bench;
+  the OS and its ACC terminal run inside one QEMU virtual machine.
+- **Boot path**: custom UEFI boot manager → Limine → freestanding
+  `x86_64-unknown-none` kernel. Kernel internals are hidden; only ACC graphics
+  and text appear in the QEMU framebuffer.
+- **Kernel**: 500-ID custom syscall ABI (version 1.4), private address spaces,
+  timer preemption, user-fault isolation, ring-3 ELF64 loader, init/launcher,
+  cooperative kernel threads, channel IPC/semaphores, heap/page lifecycle,
+  FPU/SIMD state, SMP (Limine MP), pointer/path/handle security hardening,
+  e1000 polling driver, and an in-kernel ACC terminal (PS/2 keyboard + IRQ1).
+- **Storage (M10, complete on verified paths)**: NTFS root with ATA PIO, AHCI
+  and NVMe, WAL-backed writes, `$LogFile` redo/undo, bad-sector remapping,
+  reboot persistence, and a kernel-enforced immutable system subtree at
+  `/msd/alphaOS/Root`.
+- **Milestones**: M0–M13 are complete and QEMU-verified. M14 (stable GUI
+  desktop) is specified in `M14_GUI_DESKTOP.md` and not yet implemented.
+- **Still outstanding**: a GUI desktop/window manager (M14), userspace
+  libc/SDK/toolchain and third-party apps, TCP/IP/TLS in the kernel, broad
+  hardware support, and full Win32 emulation (deliberately out of scope).
+  Do not use this kernel for daily storage or valuable NTFS disks.
 
 ## Freestanding syscall ABI
 
@@ -78,7 +74,9 @@ The freestanding kernel prototype now includes initial M1 execution-path work:
   described under M6. The address-space, cooperative scheduler, and
   timer-preemption milestones are described under M3 and M4 below.
 
-No tiny userspace demo apps are included by default.
+Boot-test ELF programs (`/sbin/init`, `/bin/hello`, `/bin/ipc-test`,
+`/bin/memory-test`) are kernel-resident in RAMFS; no third-party demo apps are
+bundled.
 
 ## M2 exception and interrupt foundations
 
@@ -118,9 +116,8 @@ saved instruction pointer, flags, and stack pointer; the scheduler saves that
 context and returns to its round-robin run loop. Resumption restores the
 registers and returns to the interrupted user instruction. Timer interrupts
 with no competing runnable process, and interrupts taken in kernel mode, return
-normally without switching tasks. FPU/SIMD state and SMP scheduling are not
-part of M4; M11 adds user-process and kernel-thread FPU/SIMD state below,
-while SMP scheduling remains unimplemented.
+normally without switching tasks. FPU/SIMD state and SMP are outside M4's
+scope; M11 adds user/kernel-thread FPU/SIMD state and cross-core SMP below.
 
 The QEMU boot self-test runs two user tasks that spin without yielding, verify
 their register state after timer-driven switches, and exit. It reports
@@ -142,8 +139,8 @@ The QEMU boot self-test triggers a page fault in one user process, verifies its
 fault exit status, and then verifies a sibling process can exit successfully.
 It reports `M5 user fault isolation: PASS` only when both outcomes are
 successful and exactly one user fault was handled. Cooperative kernel-thread
-foundations are added in M7; preemptive thread scheduling, SMP scheduling, and
-an interactive userspace launcher remain unfinished.
+foundations are added in M7, SMP in M11, and the ACC interactive terminal
+starts at boot; preemptive user-managed thread scheduling remains unfinished.
 
 ## M6 init process and userspace launcher (complete)
 
@@ -154,9 +151,9 @@ checks its exit status, and exits. The child exercises the console-write
 syscall and exits successfully. QEMU reports `M6 init launcher: PASS` only
 after init and the launched child complete successfully.
 
-This is a minimal boot-time launcher, not an interactive shell or a general
-userspace distribution. Loading external programs, libc/SDK support, and a
-general-purpose persistent filesystem remain future work.
+This is a minimal boot-time launcher, not a general userspace distribution.
+M10 adds the persistent NTFS root filesystem; userspace libc/SDK support and
+third-party app loading remain future work.
 
 ## M7 process lifecycle and cooperative kernel threads (complete)
 
@@ -171,9 +168,9 @@ context switches, and yield back to a scheduler loop. Two test workers each
 yield repeatedly and complete. QEMU reports `M7 process lifecycle: PASS` and
 `M7 kernel threads: PASS` after these checks succeed.
 
-Kernel threads are currently cooperative and internal to the kernel; there is
-no user-facing thread API, timer preemption for kernel threads, FPU/SIMD context
-management for kernel threads, or SMP scheduling.
+M7 kernel threads are cooperative and internal to the kernel; there is no
+user-facing thread API or timer preemption for kernel threads. FPU/SIMD context
+for kernel threads and cross-core SMP scheduling are added in M11 below.
 
 ## M8 IPC and synchronization primitives (complete)
 
@@ -207,30 +204,24 @@ per-mapping protection controls.
 
 ## M10 NTFS root filesystem (complete)
 
-The freestanding kernel probes the primary IDE master and slave with ATA PIO.
-It detects NTFS candidates on raw volumes and MBR/GPT partitions;
+The kernel probes storage through ATA PIO (primary IDE master/slave), AHCI,
+and NVMe, and detects NTFS candidates on raw volumes and MBR/GPT partitions;
 GPT header and partition-array checksums and partition bounds are validated.
-The experimental NTFS adapter can mount a clean volume read-only and expose
-selected metadata, directory, file-read, and ELF-loading paths. When NTFS is
-mounted, normal file and executable lookups use NTFS and missing paths do not
-fall through to `FS_FILES`; embedded boot-test programs remain kernel-resident.
-NTFS ELF files are read in chunks with fallible allocation, but are still
-limited by the fixed 8 MiB kernel heap; the explicit 2 MiB bitmap cap was
-removed, but `$Bitmap` is still materialized eagerly by the NTFS crate, so
-large volumes remain a scalability risk. Relative opens and `stat` paths are resolved against the
-current directory, and `FileReadAll` streams through a bounded 4 KiB buffer.
-The QEMU read-only test checks this no-fallback behavior, NTFS root-directory
-`fstat` and directory count, reads `/test_read.txt` when the test fixture
-includes it, and verifies that file creation is rejected with `EROFS`. A
-disposable image independently formatted by `ntfs-3g`, containing
-`/sbin/init` and `/test_read.txt` booted in QEMU; the M6 init launcher, M7
-process lifecycle, and M10 root lookup tests passed. A separate disposable
-image with nonzero `$VOLUME_INFORMATION` flags was refused. This checks the
-driver's flag handling, not actual Windows dirty-volume detection. Mount also
-refuses a root `hiberfil.sys` whose first 4 KiB is incomplete or whose header
-starts with `hibr` or `HIBR`. The signature/length rules have host-side unit
-tests; a failed check also refuses mounting. These checks have not yet been
-verified against a Windows-hibernated volume.
+A clean NTFS volume is mounted read-write and exposes metadata, directory,
+file-read/write, and ELF-loading paths. When NTFS is mounted, normal file and
+executable lookups use NTFS and missing paths do not fall through to
+`FS_FILES`; embedded boot-test programs remain kernel-resident. Relative opens
+and `stat` paths resolve against the current directory, and `FileReadAll`
+streams through a bounded 4 KiB buffer. NTFS ELF files are read in chunks with
+fallible allocation; `$Bitmap` is materialized eagerly by the NTFS crate, so
+mount bounds it against half the real heap and refuses oversized volumes with
+`VolumeTooLarge`.
+
+Dirty and hibernated volumes are refused before writes are enabled: nonzero
+`$VOLUME_INFORMATION` flags are rejected except for the benign `0x0080` bit
+that Windows sets on clean volumes, and a root `hiberfil.sys` whose first
+4 KiB is incomplete or whose header starts with `hibr`/`HIBR` is refused.
+These are header/flag checks, not full Windows hibernation-content parsing.
 
 Mutations are now WAL-backed and enabled only after a clean mount and
 successful recovery. With the volume mounted the kernel supports create,
@@ -248,6 +239,7 @@ same image):
 M10 NTFS create/write/append/rename/truncate/delete: PASS
 M10 NTFS hibernated volume refusal: PASS
 M10 NTFS reboot persistence: PASS           (boot 2)
+M10 MSD root protection: PASS
 ```
 
 The hibernation fixture is created through the kernel write path
@@ -276,7 +268,8 @@ reserved spare pool and transparently redirects later reads; it has host tests.
 
 Hibernation detection is verified with four minimal `hiberfil.sys` fixtures
 built with the `hiberfil.new` ? rename workflow from rust-fs-ntfs PR #496
-(`tools/m10_hiberfil_fixtures.ps1`): lowercase `hibr`, uppercase `HIBR`, a file
+(`tools/m10_hiberfil_fixtures.ps1`) using a `hiberfil.new` → rename workflow:
+lowercase `hibr`, uppercase `HIBR`, a file
 shorter than the 4 KiB header, and a 4 KiB zero header. QEMU results:
 `hibr`/`HIBR`/`short` are refused, `zeros` mounts clean. A full-content XPress
 hiberfil image is not required for header detection.
@@ -289,17 +282,27 @@ create/write/rename/truncate/delete, hibernation-refusal and two-boot
 persistence tests. The fixes were CC `IOCQES` at bit 20 (not 24), Identify
 Namespace `CNS=0`, and the correct `flbas` byte offset.
 
-M10 is now complete on the verified paths: IDE PIO, AHCI, and NVMe; read-only
-and WAL-backed writes; Windows-formatted and dirty/hibernated fixtures; and
-host-side crash/journal/bitmap/bad-sector tests represent all six requested
-areas. `chkdsk`, space/count queries and unsupported metadata
-operations return explicit errors rather than RAMFS-derived values.
-**M10 is still incomplete:** do not use this kernel for daily storage or modify
-valuable NTFS disks.
+M10 is complete on the verified paths: IDE PIO, AHCI, and NVMe; read-only and
+WAL-backed writes; Windows-formatted and dirty/hibernated fixtures; the
+protected `/msd/alphaOS/Root` system subtree; and host-side
+crash/journal/bitmap/bad-sector tests. `chkdsk`, space/count queries and
+unsupported metadata operations return explicit errors rather than
+RAMFS-derived values. This is an experimental kernel — do **not** use it for
+daily storage or modify valuable NTFS disks.
+
+The protected system tree lives on the main storage device at
+`/msd/alphaOS/Root` (`msd:` is the fixed device name). The kernel seeds it once
+at boot with `system.mf`, then rejects every userspace mutation under it with
+`EROFS` — case-insensitively, so alternate spellings cannot bypass the guard.
+The ACC command `msd` shows the protected path, and the boot self-test reports
+`M10 MSD root protection: PASS`.
 
 The current ATA PIO driver expects legacy IDE ports; use QEMU's `pc` machine
 model (`-machine pc`) for primary-channel disk testing. Use one QEMU VM as the
-only OS runtime with `-serial stdio`; WSL is only the host build/test bench.
+only OS runtime; WSL is only the host build/test bench. For interactive use
+omit the serial (`-serial none`) so ACC stays in the framebuffer; for headless
+tests bind serial to `127.0.0.1` only (`-serial tcp:127.0.0.1:1235,server`),
+never `0.0.0.0` and never expose the QEMU monitor remotely.
 
 Run the host-side partition validation tests from the repository root:
 
@@ -378,21 +381,23 @@ ownership, traversal and length limits (7 tests). The kernel self-test reports
 FAT ESP (bootloader, kernel, Limine) and an NTFS root partition, plus a WAL tail.
 Boot it as the only disk:
 
+Interactive (GUI terminal, no serial console):
+
+```powershell
+qemu-system-x86_64.exe -machine pc -smp 4 -m 512 -drive if=pflash,format=raw,readonly=on,file="C:\Program Files\qemu\share\edk2-x86_64-code.fd" -drive if=pflash,format=raw,file="ovmf-vars.fd" -drive file="alphaos-ntfs.img",format=raw,if=ide,index=0,media=disk -serial none
+```
+
+Wait for `ACC>` (~90 seconds), click inside the QEMU window to give it keyboard
+focus, then `auth alphaos-dev` (or your stored password) to unlock.
+
+Headless test variant (loopback serial only, never `0.0.0.0`):
+
 ```powershell
 qemu-system-x86_64.exe -machine pc -smp 4 -m 512 -display none -drive if=pflash,format=raw,readonly=on,file="C:\Program Files\qemu\share\edk2-x86_64-code.fd" -drive if=pflash,format=raw,file="ovmf-vars.fd" -drive file="alphaos-ntfs.img",format=raw,if=ide,index=0,media=disk -serial tcp:127.0.0.1:1235,server
 ```
 
-Verified: NTFS mount, WAL write/read, hibernation refusal and two-boot
-persistence all pass from this single image.
-
-## MSD system root
-
-The main storage device has a protected system tree at
-`/msd/alphaOS/Root` (the `msd:` device name is fixed after the colon). The
-kernel seeds this tree once at boot with `system.mf`, then rejects every
-userspace mutation under it with `EROFS` — nobody can change the system root.
-The ACC command `msd` shows the protected path. Boot self-test reports
-`M10 MSD root protection: PASS`.
+Verified from this single image: NTFS mount, WAL write/read, hibernation
+refusal, two-boot persistence, and protected `/msd/alphaOS/Root` enforcement.
 
 ## PE inspection (read-only)
 
@@ -417,8 +422,8 @@ Supported/verified matrix (this host, not a general hardware claim):
 | Firmware | QEMU `edk2-x86_64-code.fd` + `ovmf-vars.fd`, `-machine pc` |
 | Storage | ATA PIO (primary channel), AHCI, NVMe (`-device nvme`) |
 | NTFS images | disposable `ntfs-3g` image; Windows-created VHD; dirty and `hiberfil.sys` fixtures |
-| Expected output | `M10 NTFS ...: PASS`, `M11 SMP: PASS`, `M12 security: PASS` on serial |
-| Unsupported | graphics/userland, external apps, broad hardware, real Windows hibernation content, network-exposed serial |
+| Expected output | `M10 NTFS ...: PASS`, `M10 MSD root protection: PASS`, `M11 SMP: PASS`, `M12 security: PASS` on serial |
+| Unsupported | GUI desktop/window manager (M14), third-party apps, broad hardware, real Windows hibernation content, network-exposed serial |
 
 `tools/m13_release_check.ps1` performs clean UEFI + freestanding builds, runs
 all host test suites, and boots the documented QEMU matrix; results are written
@@ -427,13 +432,7 @@ console requires `auth <token>` before accepting commands. Bind QEMU serial to
 `127.0.0.1`, never `0.0.0.0` (see `SECURITY.md`). Exact results and limitations
 are in `RELEASE-0.3.0.md`; `m13_results.txt` is generated by the check script.
 
-## M14 stable GUI desktop (planned)
-
-`M14_GUI_DESKTOP.md` defines the next milestone: a stable, QEMU-only GUI
-desktop built from AlphaOS's own framebuffer, input, IPC, and `.alphx` runtime
-— pointer/keyboard input, window manager, desktop shell, ACC terminal window,
-app crash isolation, and a stress/soak verification harness. It is a
-specification only; no M14 implementation is claimed yet.
+## ACC terminal and utilities
 
 ACC uses a custom 16x16 scaled glyph renderer with a green panel frame and a
 bright `ACC>` prompt — the only graphics in the QEMU framebuffer.
@@ -485,6 +484,14 @@ with the kernel's own SHA-256 implementation.
 A minimal polling e1000 driver (`net.rs`) is present for QEMU virtual Ethernet;
 `tools/net_check.ps1` boots a VM with `-device e1000` to check detection/link.
 There is still no TCP/IP or TLS stack, so no HTTPS download happens in-kernel.
+
+## M14 stable GUI desktop (planned)
+
+`M14_GUI_DESKTOP.md` defines the next milestone: a stable, QEMU-only GUI
+desktop built from AlphaOS's own framebuffer, input, IPC, and `.alphx` runtime
+— pointer/keyboard input, window manager, desktop shell, ACC terminal window,
+app crash isolation, and a stress/soak verification harness. It is a
+specification only; no M14 implementation is claimed yet.
 
 ## UEFI shell/kernel features
 
@@ -559,20 +566,32 @@ signed with keys trusted by firmware.
 bootloader/
   src/main.rs                 UEFI boot menu; Limine/Windows entries
 kernel-freestanding/
-  src/main.rs                 Freestanding kernel, syscall dispatch, M1 exec path
+  src/main.rs                 Freestanding kernel, ACC terminal, syscall dispatch
+  src/alpha_cmd.rs            ACC command table, auth, password, .aus updates
+  src/ntfs.rs                 NTFS mount, WAL mutations, protected MSD root
+  src/ntfs_journal_writer.rs  $LogFile redo/undo
   src/storage.rs              ATA PIO primary-channel block-device driver
-  src/keyboard.rs             PS/2 keyboard/input queue
-  src/font.rs                 Built-in bitmap font
+  src/ahci.rs, src/nvme.rs     AHCI and NVMe storage drivers
+  src/smp.rs, src/interrupts.rs  SMP startup, IDT/PIC, timer and keyboard IRQs
+  src/ps2.rs, src/keyboard.rs PS/2 controller and scancode decoder
+  src/input.rs, src/font.rs   Input queue and 8x8 bitmap font
+  src/security.rs             User-range, path, and handle validation
+  src/sha256.rs, src/aus.rs    Update verification and .aus script parser
+  src/net.rs                  Polling e1000 driver
   linker-x86_64.ld            x86-64 kernel ELF linker layout
   syscall-abi/                Shared syscall ABI IDs/metadata/tests
   limine.conf                 Limine boot entry
+tools/                        Image, update, conversion, and verification scripts
 esp/                          ESP staging folder
+M14_GUI_DESKTOP.md            Stable GUI desktop milestone specification
+RELEASE-0.3.0.md              Release notes and verified matrix
 ```
 
 ## Versions
 
 - 0.1.0 - Single EFI with kernel inside (no separate files)
 - 0.2.0 - Cleaner/separate boot manager and kernel layout
+- 0.3.0 - Freestanding Limine kernel, ACC terminal, NTFS root (M0–M13)
 
 ## License
 
