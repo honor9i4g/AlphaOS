@@ -546,6 +546,72 @@ remains mandatory for the terminal window.
 - Multi-monitor, GPU acceleration, or hardware outside the QEMU test matrix.
 - Replacing the protected `/msd/alphaOS/Root` immutability rule.
 
+## M15 C `.alphx` ACC terminal (complete)
+
+The ACC terminal is a freestanding **C** userspace app (`apps/acc/acc.c`,
+built by `tools/build_acc_alphx.ps1`) packaged as ALPHX v2 (`acc.alphx`:
+64-byte header + ELF64 payload), launched by the kernel in ring 3 at boot from
+protected `/msd/alphaOS/Root/acc.alphx` (embedded fallback for emergency boot).
+The kernel draws no text or graphics itself; it serves six syscalls
+(`AccFbInfo`, `AccFbFill`, `AccFbBlit`, `AccAuth`, `AccPassChange`,
+`AccCommand`; ABI 1.5, 506 IDs). The C app owns the font, framebuffer layout,
+prompt, line editing, wrap, scrolling, 256-line Up/Down scrollback, keyboard
+decoding, F1–F12, auth gate, and 500 custom AlphaOS command names
+(`apps/acc/cmdnames.h`). Verified in QEMU: `auth`, `echo`, `help`, `mount`,
+protected-root `EROFS`, Up/Down scrolling, and M10–M12 self-tests all pass.
+
+## M16 whole OS on NTFS (planned)
+
+Status: **specification / planned** — not yet implemented.
+
+### Goal
+
+Make the **entire AlphaOS runtime** live on and boot from an NTFS-formatted
+drive: no FAT ESP, no separate `esp/` staging partition. Kernel, boot chain,
+ACC `.alphx` terminal, configuration, and system apps are seeded once into the
+protected `/msd/alphaOS/Root` tree and are immutable to userspace thereafter.
+
+### Baseline (at M15)
+
+- `alphaos-ntfs.img` is an MBR disk with a 32 MB active FAT ESP
+  (`BOOTX64.EFI`, `LIMINE.EFI`, `limine.conf`, `boot/alphaos-kernel`) plus a
+  108 MB NTFS root partition and a WAL tail.
+- Kernel seeds `/msd/alphaOS/Root/system.mf` and `acc.alphx`; all userspace
+  mutations under that tree return `EROFS` (case-insensitively).
+- NTFS supports WAL-backed writes, recovery, `$LogFile` redo/undo,
+  bad-sector remapping, and dirty/hibernated volume refusal.
+
+### Phases and deliverables
+
+| Phase | Name | Scope |
+|---|---|---|
+| M16.1 | NTFS boot chain | UEFI/Limine or minimal NTFS boot stub able to load the kernel directly from an NTFS partition (no FAT ESP) |
+| M16.2 | System tree layout | Seed kernel, boot chain, `limine.conf`, `acc.alphx` and system apps under `/msd/alphaOS/Root/boot`, `/system`, `/apps` with `EROFS` protection |
+| M16.3 | Kernel from NTFS | Boot loads kernel and ACC `.alphx` exclusively from NTFS; embedded fallback retained only for emergency recovery |
+| M16.4 | `.alphx` app loader | Kernel `ars` loader installs/launches `.alphx` apps from the NTFS system root with integrity checks |
+| M16.5 | Image builder | `tools/make_ntfs_only.ps1` builds a single-partition NTFS disk image verifiable with OVMF in QEMU |
+| M16.6 | Acceptance & release | Boot/persistence/dirty/hiberfil/EROFS matrix, M10–M15 regression, 30-minute soak, saved `alphaos-ntfs.img` |
+
+### Acceptance criteria (pass/fail)
+
+1. QEMU/OVMF boots AlphaOS from a disk with **only** an NTFS partition (no FAT ESP).
+2. `/msd/alphaOS/Root` contains the kernel, boot files, and `acc.alphx`; writes
+   to any path under it return `ERR: EROFS: protected system path`.
+3. `ACC>` appears with auth gate; `auth`, `help`, `echo`, `show`, `write` and
+   Up/Down scrolling work from the NTFS-loaded C `.alphx` app.
+4. Two consecutive boots on the same NTFS disk pass persistence, WAL recovery,
+   dirty-volume refusal, and `hiberfil.sys` header refusal.
+5. `M10 NTFS ...: PASS`, `M10 MSD root protection: PASS`, `M11 SMP: PASS`,
+   `M12 security: PASS` and all M15 checks pass.
+6. 30-minute soak with redraw, timer ticks, and file churn: no panic, freeze,
+   or corruption.
+
+### Non-goals
+
+- Windows `bootmgr`/BCD/NTLDR compatibility, BitLocker, dynamic disks, or
+  GPT-only firmware requirements beyond the verified QEMU matrix.
+- Relaxing `/msd/alphaOS/Root` immutability or importing proprietary NTFS code.
+
 ## ACC terminal and utilities
 
 ACC is a **C-compiled `.alphx` userspace app** (`apps/acc/acc.c`, built by
@@ -587,7 +653,8 @@ where the kernel has no TCP/TLS or archive stack).
 
 ### 500 custom AlphaOS command names
 
-`tools/aos_commands.tsv` registers 500 general AlphaOS custom command names
+The C `.alphx` ACC app (`apps/acc/cmdnames.h`, generated from
+`tools/aos_commands.tsv`) recognizes 500 general AlphaOS custom command names
 (e.g. `fs_ldc`, `tx_dfc`, `si_phs`). Names backed by an existing AlphaOS
 handler forward to it; the rest return `ENOTSUP`. These are AlphaOS's own
 command names — no Linux command names, shell, ABI, or utility code is used.

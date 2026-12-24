@@ -27,7 +27,6 @@ mod aus;
 mod alpha_cmd;
 mod acc_app;
 mod alphx;
-mod aos_catalog;
 
 use crate::ntfs::read_at;
 

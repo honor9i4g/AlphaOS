@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "font.h"
+#include "cmdnames.h"
 
 #define SYS_EXIT             0
 #define SYS_KINPUT_POLL      457
@@ -40,6 +41,48 @@
 #define BUF_CAP  4096
 
 static size_t strlen(const char *s);
+static void acc_draw_text(const char *text);
+static long sys6(long id, long a0, long a1, long a2, long a3, long a4, long a5);
+
+static const char *aos_cmd_lookup(const char *name) {
+    for (unsigned int i = 0; i < AOS_CMD_NAME_COUNT; i++) {
+        const char *candidate = AOS_CMD_NAMES[i].name;
+        const char *a = name;
+        const char *b = candidate;
+        while (*a && *a == *b) { a++; b++; }
+        if (*a == 0 && *b == 0) return AOS_CMD_NAMES[i].maps_to;
+    }
+    return 0;
+}
+
+/* Returns 1 if the line used a custom AlphaOS command name. */
+static int aos_cmd_run(const char *line, char *out) {
+    unsigned int k = 0;
+    while (line[k] && line[k] != ' ' && k < LINE_CAP) k++;
+    char key[LINE_CAP];
+    for (unsigned int i = 0; i < k; i++) key[i] = line[i];
+    key[k] = 0;
+    const char *mapped = aos_cmd_lookup(key);
+    if (!mapped) return 0;
+    if (mapped[0] == 0) {
+        acc_draw_text("ERR: ENOTSUP\n");
+        return 1;
+    }
+    char cmdline[BUF_CAP];
+    unsigned int n = 0;
+    for (const char *p = mapped; *p && n + 1 < BUF_CAP; p++) cmdline[n++] = *p;
+    const char *rest = line + k;
+    for (const char *p = rest; *p && n + 1 < BUF_CAP; p++) cmdline[n++] = *p;
+    cmdline[n] = 0;
+    long outlen = sys6(SYS_ACC_COMMAND, (long)cmdline, (long)n,
+                       (long)out, (long)(BUF_CAP - 1), 0, 0);
+    if (outlen > 0) {
+        out[outlen] = 0;
+        acc_draw_text(out);
+        acc_draw_text("\n");
+    }
+    return 1;
+}
 
 struct AccFbInfo {
     uint64_t width, height, pitch;
@@ -362,7 +405,7 @@ void acc_main(void) {
                     acc_draw_text(sys6(SYS_ACC_PASS_CHANGE, (long)line, (long)line_len,
                                        0, 0, 0, 0) ? "password changed\n"
                                                    : "password change failed: current password incorrect\n");
-                } else {
+                } else if (!aos_cmd_run(line, out_buf)) {
                     long n = sys6(SYS_ACC_COMMAND, (long)line, (long)line_len,
                                   (long)out_buf, (long)(BUF_CAP - 1), 0, 0);
                     if (n > 0) {

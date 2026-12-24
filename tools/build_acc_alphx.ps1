@@ -6,6 +6,9 @@ $src = Join-Path $repo 'apps\acc'
 $elf = Join-Path $src 'acc.elf'
 $out = Join-Path $src 'acc.alphx'
 
+# Regenerate font.h and cmdnames.h BEFORE compiling acc.c.
+python "$repo\tools\gen_cmdnames.py"
+
 # Regenerate font.h from the Rust font table BEFORE compiling acc.c.
 python -c "
 import re

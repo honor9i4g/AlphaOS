@@ -1,6 +1,0 @@
-ALPHABOS FREESTANDING KERNEL
-PIT timer IRQ0: active
-Type keys, Backspace edits, Enter submits.
-key events
-isolation: PASS
-glyph

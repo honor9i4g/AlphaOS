@@ -177,10 +177,7 @@ pub fn sc_acc_command(
         Ok(l) => l,
         Err(e) => return crate::syscall_error(e),
     };
-    let result = match crate::aos_catalog::dispatch(&line) {
-        Some(custom) => custom,
-        None => crate::alpha_cmd::dispatch(&line),
-    };
+    let result = crate::alpha_cmd::dispatch(&line);
     let text = match result {
         Ok(out) => out,
         Err(e) => alloc::format!("ERR: {}", e),
