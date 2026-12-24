@@ -585,6 +585,13 @@ auth. Custom utility commands: `sub`, `field`, `order`, `once`, `compare`,
 `bind`, plus `fetch`, `pull`, `probe`, `secure`, `svc` and `pack` (status-only
 where the kernel has no TCP/TLS or archive stack).
 
+### 500 custom AlphaOS command names
+
+`tools/aos_commands.tsv` registers 500 general AlphaOS custom command names
+(e.g. `fs_ldc`, `tx_dfc`, `si_phs`). Names backed by an existing AlphaOS
+handler forward to it; the rest return `ENOTSUP`. These are AlphaOS's own
+command names — no Linux command names, shell, ABI, or utility code is used.
+
 ACC commands: `reboot` performs a machine reset, `shutdown` powers off via the
 QEMU/ACPI ports, and `update` reports the configured update server
 `https://alphaos-update.pages.dev/latest.json` with a 25 MiB part cap.
