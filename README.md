@@ -390,8 +390,13 @@ Boot it as the only disk:
 
 Interactive (GUI terminal, no serial console):
 
+Place `alphaos-ntfs.img`, `ovmf-code.fd` (copy of QEMU's
+`edk2-x86_64-code.fd`) and `ovmf-vars.fd` in one folder with **no spaces** in
+its path, then run this single line (no quotes needed — works in PowerShell,
+cmd and other shells):
+
 ```powershell
-qemu-system-x86_64.exe -machine pc -smp 4 -m 512 -drive if=pflash,format=raw,readonly=on,file="C:\Program Files\qemu\share\edk2-x86_64-code.fd" -drive if=pflash,format=raw,file="ovmf-vars.fd" -drive file="alphaos-ntfs.img",format=raw,if=ide,index=0,media=disk -serial none
+qemu-system-x86_64.exe -machine pc -smp 4 -m 512 -drive if=pflash,format=raw,readonly=on,file=C:\Users\ITO-ICI-2\Downloads\ovmf-code.fd -drive if=pflash,format=raw,file=C:\Users\ITO-ICI-2\Downloads\ovmf-vars.fd -drive file=C:\Users\ITO-ICI-2\Downloads\alphaos-ntfs.img,format=raw,if=ide,index=0,media=disk -serial none
 ```
 
 Wait for `ACC>` (~90 seconds), click inside the QEMU window to give it keyboard
@@ -400,7 +405,7 @@ focus, then `auth alphaos-dev` (or your stored password) to unlock.
 Headless test variant (loopback serial only, never `0.0.0.0`):
 
 ```powershell
-qemu-system-x86_64.exe -machine pc -smp 4 -m 512 -display none -drive if=pflash,format=raw,readonly=on,file="C:\Program Files\qemu\share\edk2-x86_64-code.fd" -drive if=pflash,format=raw,file="ovmf-vars.fd" -drive file="alphaos-ntfs.img",format=raw,if=ide,index=0,media=disk -serial tcp:127.0.0.1:1235,server
+qemu-system-x86_64.exe -machine pc -smp 4 -m 512 -display none -drive if=pflash,format=raw,readonly=on,file=C:\Users\ITO-ICI-2\Downloads\ovmf-code.fd -drive if=pflash,format=raw,file=C:\Users\ITO-ICI-2\Downloads\ovmf-vars.fd -drive file=C:\Users\ITO-ICI-2\Downloads\alphaos-ntfs.img,format=raw,if=ide,index=0,media=disk -serial tcp:127.0.0.1:1235,server
 ```
 
 Verified from this single image: NTFS mount, WAL write/read, hibernation
