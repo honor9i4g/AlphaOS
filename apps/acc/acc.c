@@ -295,7 +295,7 @@ void acc_main(void) {
             const char *cmd = fkeys[code - 0x3A];
             ensure_live();
             newline();
-            long n = sys6(SYS_ACC_COMMAND, (long)cmd, (long)(strlen(cmd) + 1),
+            long n = sys6(SYS_ACC_COMMAND, (long)cmd, (long)strlen(cmd),
                           (long)out_buf, (long)(BUF_CAP - 1), 0, 0);
             if (n > 0) {
                 out_buf[n] = 0;
@@ -350,7 +350,7 @@ void acc_main(void) {
             if (line_len > 0) {
                 line[line_len] = 0;
                 if (!authenticated) {
-                    if (sys6(SYS_ACC_AUTH, (long)line, (long)(line_len + 1),
+                    if (sys6(SYS_ACC_AUTH, (long)line, (long)line_len,
                              0, 0, 0, 0)) {
                         authenticated = 1;
                         acc_draw_text("ACC authenticated\n");
@@ -359,11 +359,11 @@ void acc_main(void) {
                     }
                 } else if (line_len >= 5 && line[0] == 'p' && line[1] == 'a' &&
                            line[2] == 's' && line[3] == 's' && line[4] == ' ') {
-                    acc_draw_text(sys6(SYS_ACC_PASS_CHANGE, (long)line, (long)(line_len + 1),
+                    acc_draw_text(sys6(SYS_ACC_PASS_CHANGE, (long)line, (long)line_len,
                                        0, 0, 0, 0) ? "password changed\n"
                                                    : "password change failed: current password incorrect\n");
                 } else {
-                    long n = sys6(SYS_ACC_COMMAND, (long)line, (long)(line_len + 1),
+                    long n = sys6(SYS_ACC_COMMAND, (long)line, (long)line_len,
                                   (long)out_buf, (long)(BUF_CAP - 1), 0, 0);
                     if (n > 0) {
                         out_buf[n] = 0;

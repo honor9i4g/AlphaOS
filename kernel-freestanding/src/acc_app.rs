@@ -139,7 +139,9 @@ pub fn sc_acc_fb_blit(
 fn read_line(ptr: u64, len: u64) -> Result<alloc::string::String, u64> {
     let bytes = crate::sc_read_user(ptr, len)?;
     let text = core::str::from_utf8(bytes).map_err(|_| syscall::EINVAL)?;
-    Ok(alloc::string::String::from(text.trim()))
+    Ok(alloc::string::String::from(
+        text.trim_matches(|c: char| c.is_whitespace() || c == '\0'),
+    ))
 }
 
 pub fn sc_acc_auth(ptr: u64, len: u64) -> syscall::SyscallResult {
