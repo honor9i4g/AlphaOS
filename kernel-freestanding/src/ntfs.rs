@@ -812,8 +812,9 @@ pub fn seed_msd_root() {
     let _ = create_dir("/msd");
     let _ = create_dir("/msd/alphaOS");
     let _ = create_dir(MSD_ROOT);
-    let manifest = b"AlphaOS MSD root\nkernel: /boot/alphaos-kernel\nbootloader: EFI/BOOT/BOOTX64.EFI\nacc: in-kernel ACC terminal\n";
+    let manifest = b"AlphaOS MSD root\nkernel: /boot/alphaos-kernel\nbootloader: EFI/BOOT/BOOTX64.EFI\nacc: /msd/alphaOS/Root/acc.alphx (C .alphx userspace terminal)\n";
     let _ = write_at("/msd/alphaOS/Root/system.mf", 0, manifest);
+    let _ = write_at("/msd/alphaOS/Root/acc.alphx", 0, crate::alphx::ACC_ALPHX);
     MSD_SEEDING.store(false, Ordering::Release);
 }
 

@@ -21,6 +21,11 @@ without losing the existing QEMU-testable shell.
   and NVMe, WAL-backed writes, `$LogFile` redo/undo, bad-sector remapping,
   reboot persistence, and a kernel-enforced immutable system subtree at
   `/msd/alphaOS/Root`.
+- **ACC terminal (M15)**: a freestanding **C** `.alphx` userspace app
+  (`apps/acc/acc.c`) running in ring 3, loaded at boot from the protected
+  `/msd/alphaOS/Root/acc.alphx`. It owns the font, framebuffer layout, prompt,
+  line editing, wrapping, scrolling, Up/Down scrollback, and keyboard decoding;
+  the kernel provides only framebuffer/FS/auth syscalls and draws nothing.
 - **Milestones**: M0–M13 are complete and QEMU-verified. M14 (stable GUI
   desktop) is specified below and not yet implemented.
 - **Still outstanding**: a GUI desktop/window manager (M14), userspace
@@ -30,9 +35,11 @@ without losing the existing QEMU-testable shell.
 
 ## Freestanding syscall ABI
 
-The freestanding kernel defines **500** syscall IDs (`0-499`) in
+The freestanding kernel defines **506** syscall IDs (`0-505`) in
 [kernel-freestanding/syscall-abi](kernel-freestanding/syscall-abi) as the
-planned kernel/application interface (ABI version 1.4). IDs are sequential and
+planned kernel/application interface (ABI version 1.5). IDs 500–505 are the
+`AccFbInfo`, `AccFbFill`, `AccFbBlit`, `AccAuth`, `AccPassChange` and
+`AccCommand` services used by the C `.alphx` ACC terminal app. IDs are sequential and
 stable; each ID has name/category/argument metadata. This is the ABI table size,
 not a claim that 500 complete OS services are implemented: many handlers are
 minimal stubs or return defined errors such as `ENOTSUP`.
@@ -405,7 +412,7 @@ refusal, two-boot persistence, and protected `/msd/alphaOS/Root` enforcement.
 imported DLLs and export names — without extracting or embedding any code.
 Proprietary binaries such as `ntoskrnl.exe` are gitignored and must not be added
 to this repository. AlphaOS does not implement the Windows NT syscall ABI; its
-500 ABI IDs are its own interface.
+506 ABI IDs are its own interface.
 
 `syscall-abi/src/wincompat.rs` is a **custom-named compatibility surface**:
 `AosOpen`, `AosRead`, `AosFileWrite`, `AosHeapAlloc`, `AosExit`, etc. map to the
@@ -445,9 +452,9 @@ Linux, or third-party GUI code is imported.
 
 - UEFI/OVMF → Limine → freestanding `x86_64-unknown-none` kernel.
 - Limine framebuffer (32bpp RGB, 1280x800 in the test VM) is owned exclusively
-  by the ACC terminal: custom 8x8-derived 16x16 scaled font, green panel frame,
-  bright `ACC>` prompt, single-line input, horizontal wrap, vertical scrolling,
-  and 256-line Up/Down scrollback.
+  by the C `.alphx` ACC app: custom 8x8-derived 16x16 scaled font, green panel
+  frame, bright `ACC>` prompt, single-line input, horizontal wrap, vertical
+  scrolling, and 256-line Up/Down scrollback.
 - PS/2 keyboard on IRQ1 with full scancode decoder (Shift, Caps Lock, Backspace,
   Enter, punctuation, F1–F12). PS/2 mouse is **not** implemented yet.
 - NTFS root with WAL, protected immutable system subtree `/msd/alphaOS/Root`
@@ -535,6 +542,15 @@ remains mandatory for the terminal window.
 - Replacing the protected `/msd/alphaOS/Root` immutability rule.
 
 ## ACC terminal and utilities
+
+ACC is a **C-compiled `.alphx` userspace app** (`apps/acc/acc.c`, built by
+`tools/build_acc_alphx.ps1`), launched by the kernel in ring 3 at boot from
+`/msd/alphaOS/Root/acc.alphx` (with an embedded copy for emergency boot without
+NTFS). `.alphx` v2 is a 64-byte `ALPHX` header plus a freestanding ELF64
+payload validated by the kernel's ELF loader (`kernel-freestanding/src/alphx.rs`).
+The kernel never draws text or graphics itself — `kernel-freestanding/src/acc_app.rs`
+only serves framebuffer fill/blit, auth, password change, and command dispatch
+syscalls to the app.
 
 ACC uses a custom 16x16 scaled glyph renderer with a green panel frame and a
 bright `ACC>` prompt — the only graphics in the QEMU framebuffer.

@@ -12,8 +12,8 @@
 pub mod wincompat;
 
 pub const SYSCALL_ABI_MAJOR: u16 = 1;
-pub const SYSCALL_ABI_MINOR: u16 = 4;
-pub const SYSCALL_COUNT: usize = 500;
+pub const SYSCALL_ABI_MINOR: u16 = 5;
+pub const SYSCALL_COUNT: usize = 506;
 
 pub const EPERM: u64 = 1;
 pub const ENOENT: u64 = 2;
@@ -838,6 +838,13 @@ pub enum SyscallId {
     KPowerSuspend = 497,
     KSyscallCount = 498,
     KMilestoneCheck = 499,
+    // M15 ACC .alphx app services (C userspace terminal -> kernel hardware/FS).
+    AccFbInfo = 500,
+    AccFbFill = 501,
+    AccFbBlit = 502,
+    AccAuth = 503,
+    AccPassChange = 504,
+    AccCommand = 505,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4357,6 +4364,48 @@ pub const SYSCALLS: [SyscallInfo; SYSCALL_COUNT] = [
         argument_count: 0,
         arguments: ["", "", "", "", "", ""],
     },
+    SyscallInfo {
+        id: SyscallId::AccFbInfo,
+        name: "acc_fb_info",
+        category: SyscallCategory::Device,
+        argument_count: 1,
+        arguments: ["info_ptr", "", "", "", "", ""],
+    },
+    SyscallInfo {
+        id: SyscallId::AccFbFill,
+        name: "acc_fb_fill",
+        category: SyscallCategory::Device,
+        argument_count: 5,
+        arguments: ["x", "y", "w", "h", "rgb", ""],
+    },
+    SyscallInfo {
+        id: SyscallId::AccFbBlit,
+        name: "acc_fb_blit",
+        category: SyscallCategory::Device,
+        argument_count: 5,
+        arguments: ["pixels_ptr", "x", "y", "w", "h", ""],
+    },
+    SyscallInfo {
+        id: SyscallId::AccAuth,
+        name: "acc_auth",
+        category: SyscallCategory::Process,
+        argument_count: 2,
+        arguments: ["text_ptr", "text_len", "", "", "", ""],
+    },
+    SyscallInfo {
+        id: SyscallId::AccPassChange,
+        name: "acc_pass_change",
+        category: SyscallCategory::Process,
+        argument_count: 2,
+        arguments: ["text_ptr", "text_len", "", "", "", ""],
+    },
+    SyscallInfo {
+        id: SyscallId::AccCommand,
+        name: "acc_command",
+        category: SyscallCategory::Process,
+        argument_count: 4,
+        arguments: ["cmd_ptr", "cmd_len", "out_ptr", "out_cap", "", ""],
+    },
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4401,7 +4450,7 @@ mod tests {
 
     #[test]
     fn syscall_table_has_stable_sequential_ids_and_complete_metadata() {
-        assert_eq!(SYSCALLS.len(), 500);
+        assert_eq!(SYSCALLS.len(), SYSCALL_COUNT);
         for (number, info) in SYSCALLS.iter().enumerate() {
             assert_eq!(info.id as usize, number);
             assert!(!info.name.is_empty());
@@ -4470,7 +4519,7 @@ mod tests {
     fn get_abi_version_returns_major_minor_pair() {
         let result = dispatch(SyscallId::GetAbiVersion as u64, [0; 6]);
 
-        assert_eq!(result.value, 0x0001_0004);
+        assert_eq!(result.value, 0x0001_0005);
         assert_eq!(result.error, 0);
     }
 

@@ -25,6 +25,8 @@ mod sha256;
 mod aus;
 
 mod alpha_cmd;
+mod acc_app;
+mod alphx;
 
 use crate::ntfs::read_at;
 
@@ -1978,538 +1980,6 @@ fn ntfs_write_self_test() {
     });
 }
 
-static ACC_ROW: AtomicU64 = AtomicU64::new(0);
-static ACC_COL: AtomicU64 = AtomicU64::new(0);
-static ACC_FRAME: AtomicBool = AtomicBool::new(false);
-
-const ACC_X: usize = 24;
-const ACC_Y: usize = 28;
-const ACC_LINE_H: usize = 20;
-const ACC_CHAR_W: usize = 16;
-const ACC_BG: (u8, u8, u8) = (0x10, 0x14, 0x1C);
-
-// Scrollback: committed output lines are kept in a ring so Up/Down can review
-// history without losing it when the screen fills.
-const ACC_HIST_CAP: usize = 256;
-const ACC_LINE_CAP: usize = 128;
-static mut ACC_HISTORY: [[u8; ACC_LINE_CAP]; ACC_HIST_CAP] = [[0; ACC_LINE_CAP]; ACC_HIST_CAP];
-static mut ACC_HIST_LEN: [usize; ACC_HIST_CAP] = [0; ACC_HIST_CAP];
-static ACC_HIST_HEAD: AtomicU64 = AtomicU64::new(0);
-static ACC_HIST_COUNT: AtomicU64 = AtomicU64::new(0);
-static ACC_SCROLL: AtomicU64 = AtomicU64::new(0);
-static mut ACC_CURLINE: [u8; ACC_LINE_CAP] = [0; ACC_LINE_CAP];
-static mut ACC_CURLEN: usize = 0;
-
-/// Custom 16x16 ACC font: scales the built-in 8x8 glyphs 2x and draws a panel
-/// frame so the terminal looks distinct from kernel text.
-fn acc_text_2x(
-    address: *mut u8,
-    width: usize,
-    height: usize,
-    pitch: usize,
-    format: PixelFormat,
-    x: usize,
-    y: usize,
-    text: &str,
-    red: u8,
-    green: u8,
-    blue: u8,
-) {
-    for (index, byte) in text.bytes().enumerate() {
-        if !(32..=126).contains(&byte) {
-            continue;
-        }
-        let glyph = &font::FONT8X8[((byte - 32) as usize) * 8..((byte - 32) as usize) * 8 + 8];
-        let origin = x.saturating_add(index.saturating_mul(16));
-        for (row, bits) in glyph.iter().enumerate() {
-            for column in 0..8 {
-                if bits & (0x80 >> column) == 0 {
-                    continue;
-                }
-                for dy in 0..2 {
-                    for dx in 0..2 {
-                        write_pixel(
-                            address,
-                            width,
-                            height,
-                            pitch,
-                            format,
-                            origin + column * 2 + dx,
-                            y + row * 2 + dy,
-                            red,
-                            green,
-                            blue,
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn acc_frame(console: &Console) {
-    if ACC_FRAME.load(Ordering::Acquire) {
-        return;
-    }
-    // Header band + separator in ACC green.
-    for y in 4..12 {
-        for x in 16..console.width.saturating_sub(16) {
-            write_pixel(
-                console.address,
-                console.width,
-                console.height,
-                console.pitch,
-                console.pixel_format,
-                x,
-                y,
-                0x20,
-                0x50,
-                0x20,
-            );
-        }
-    }
-    for y in 18..20 {
-        for x in 16..console.width.saturating_sub(16) {
-            write_pixel(
-                console.address,
-                console.width,
-                console.height,
-                console.pitch,
-                console.pixel_format,
-                x,
-                y,
-                0x40,
-                0xC0,
-                0x40,
-            );
-        }
-    }
-    ACC_FRAME.store(true, Ordering::Release);
-}
-
-/// Size of the ACC text grid (rows x columns) below the header band.
-fn acc_grid(console: &Console) -> (usize, usize) {
-    let rows = console
-        .height
-        .saturating_sub(ACC_Y + 18)
-        .saturating_div(ACC_LINE_H)
-        .max(1);
-    let cols = console
-        .width
-        .saturating_sub(ACC_X + 16)
-        .saturating_div(ACC_CHAR_W)
-        .max(1);
-    (rows, cols)
-}
-
-fn acc_console() -> Option<&'static Console> {
-    let ptr = unsafe { core::ptr::addr_of!(SYSCALL_CONSOLE).read_volatile() };
-    if ptr.is_null() {
-        None
-    } else {
-        Some(unsafe { &*ptr })
-    }
-}
-
-/// Erase one character cell (used by Backspace).
-fn acc_clear_cell(console: &Console, col: usize, row: usize) {
-    let x = ACC_X + col.saturating_mul(ACC_CHAR_W);
-    let y = ACC_Y + row.saturating_mul(ACC_LINE_H);
-    for dy in 0..ACC_LINE_H {
-        for dx in 0..ACC_CHAR_W {
-            write_pixel(
-                console.address,
-                console.width,
-                console.height,
-                console.pitch,
-                console.pixel_format,
-                x + dx,
-                y + dy,
-                ACC_BG.0,
-                ACC_BG.1,
-                ACC_BG.2,
-            );
-        }
-    }
-}
-
-/// Scroll the ACC text area up one line and clear the bottom line. This keeps
-/// history visible instead of wrapping back to row zero and overwriting it.
-fn acc_scroll(console: &Console) {
-    let (rows, _) = acc_grid(console);
-    let top = ACC_Y;
-    let bottom = ACC_Y + rows.saturating_mul(ACC_LINE_H);
-    let shift = ACC_LINE_H;
-    if bottom <= top + shift {
-        return;
-    }
-    unsafe {
-        for y in top..(bottom - shift) {
-            let src = console.address.add((y + shift) * console.pitch);
-            let dst = console.address.add(y * console.pitch);
-            core::ptr::copy(src, dst, console.pitch);
-        }
-    }
-    for y in (bottom - shift)..bottom {
-        for x in 0..console.width {
-            write_pixel(
-                console.address,
-                console.width,
-                console.height,
-                console.pitch,
-                console.pixel_format,
-                x,
-                y,
-                ACC_BG.0,
-                ACC_BG.1,
-                ACC_BG.2,
-            );
-        }
-    }
-}
-
-// ---- scrollback history -------------------------------------------------
-fn acc_hist_count() -> usize {
-    ACC_HIST_COUNT.load(Ordering::Relaxed) as usize
-}
-
-fn acc_hist_push(line: &[u8]) {
-    unsafe {
-        let head = ACC_HIST_HEAD.load(Ordering::Relaxed) as usize;
-        let n = line.len().min(ACC_LINE_CAP);
-        ACC_HIST_LEN[head] = n;
-        ACC_HISTORY[head][..n].copy_from_slice(&line[..n]);
-        ACC_HIST_HEAD.store(((head + 1) % ACC_HIST_CAP) as u64, Ordering::Relaxed);
-        let count = acc_hist_count();
-        if count < ACC_HIST_CAP {
-            ACC_HIST_COUNT.store((count + 1) as u64, Ordering::Relaxed);
-        }
-    }
-}
-
-/// `from_newest`: 0 = most recently committed line.
-fn acc_hist_get(from_newest: usize) -> Option<(usize, [u8; ACC_LINE_CAP])> {
-    let count = acc_hist_count();
-    if from_newest >= count {
-        return None;
-    }
-    let head = ACC_HIST_HEAD.load(Ordering::Relaxed) as usize;
-    let index = (head + ACC_HIST_CAP - 1 - from_newest) % ACC_HIST_CAP;
-    unsafe {
-        let mut buf = [0u8; ACC_LINE_CAP];
-        let len = ACC_HIST_LEN[index];
-        buf[..len].copy_from_slice(&ACC_HISTORY[index][..len]);
-        Some((len, buf))
-    }
-}
-
-fn acc_curline_push(byte: u8) {
-    unsafe {
-        if ACC_CURLEN < ACC_LINE_CAP {
-            ACC_CURLINE[ACC_CURLEN] = byte;
-            ACC_CURLEN += 1;
-        }
-    }
-}
-
-fn acc_curline_commit() {
-    unsafe {
-        let len = ACC_CURLEN;
-        acc_hist_push(&ACC_CURLINE[..len]);
-        ACC_CURLEN = 0;
-    }
-}
-
-fn acc_clear_row(console: &Console, row: usize) {
-    let y0 = ACC_Y + row.saturating_mul(ACC_LINE_H);
-    for y in y0..(y0 + ACC_LINE_H) {
-        for x in 0..console.width {
-            write_pixel(
-                console.address,
-                console.width,
-                console.height,
-                console.pitch,
-                console.pixel_format,
-                x,
-                y,
-                ACC_BG.0,
-                ACC_BG.1,
-                ACC_BG.2,
-            );
-        }
-    }
-}
-
-fn acc_draw_hist_line(console: &Console, row: usize, from_newest: usize) {
-    acc_clear_row(console, row);
-    if let Some((len, buf)) = acc_hist_get(from_newest) {
-        if len > 0 {
-            let text = core::str::from_utf8(&buf[..len]).unwrap_or("");
-            acc_text_2x(
-                console.address,
-                console.width,
-                console.height,
-                console.pitch,
-                console.pixel_format,
-                ACC_X,
-                ACC_Y + row.saturating_mul(ACC_LINE_H),
-                text,
-                0x60,
-                0xFF,
-                0x60,
-            );
-        }
-    }
-}
-
-fn acc_shift_down(console: &Console) {
-    let (rows, _) = acc_grid(console);
-    let top = ACC_Y;
-    let bottom = ACC_Y + rows.saturating_mul(ACC_LINE_H);
-    if bottom <= top + ACC_LINE_H {
-        return;
-    }
-    unsafe {
-        for y in (top..(bottom - ACC_LINE_H)).rev() {
-            let src = console.address.add(y * console.pitch);
-            let dst = console.address.add((y + ACC_LINE_H) * console.pitch);
-            core::ptr::copy(src, dst, console.pitch);
-        }
-    }
-}
-
-fn acc_redraw_all(console: &Console) {
-    let (rows, _) = acc_grid(console);
-    let count = acc_hist_count();
-    for row in 0..rows {
-        acc_draw_hist_line(console, row, count.saturating_sub(rows - row));
-    }
-}
-
-/// Return to the live bottom of the scrollback when new output arrives.
-fn acc_ensure_live(console: &Console) {
-    if ACC_SCROLL.load(Ordering::Relaxed) != 0 {
-        ACC_SCROLL.store(0, Ordering::Relaxed);
-        acc_redraw_all(console);
-    }
-}
-
-/// Up arrow: show older output, shifting the framebuffer down one line.
-pub fn acc_scroll_up() {
-    let Some(console) = acc_console() else {
-        return;
-    };
-    let (rows, _) = acc_grid(console);
-    let count = acc_hist_count();
-    if rows == 0 || count == 0 {
-        return;
-    }
-    let scroll = ACC_SCROLL.load(Ordering::Relaxed) as usize;
-    let max = count.saturating_sub(1).min(rows.saturating_sub(1));
-    if scroll >= max {
-        return;
-    }
-    let new_scroll = scroll + 1;
-    ACC_SCROLL.store(new_scroll as u64, Ordering::Relaxed);
-    acc_shift_down(console);
-    let top_from_newest = count.saturating_sub(rows + new_scroll);
-    acc_draw_hist_line(console, 0, top_from_newest);
-}
-
-/// Down arrow: move toward the live bottom, shifting the framebuffer up.
-pub fn acc_scroll_down() {
-    let Some(console) = acc_console() else {
-        return;
-    };
-    let scroll = ACC_SCROLL.load(Ordering::Relaxed) as usize;
-    if scroll == 0 {
-        return;
-    }
-    let new_scroll = scroll - 1;
-    ACC_SCROLL.store(new_scroll as u64, Ordering::Relaxed);
-    let (rows, _) = acc_grid(console);
-    unsafe {
-        let top = ACC_Y;
-        let bottom = ACC_Y + rows.saturating_mul(ACC_LINE_H);
-        for y in top..(bottom.saturating_sub(ACC_LINE_H)) {
-            let src = console.address.add((y + ACC_LINE_H) * console.pitch);
-            let dst = console.address.add(y * console.pitch);
-            core::ptr::copy(src, dst, console.pitch);
-        }
-    }
-    let count = acc_hist_count();
-    let bottom_from_newest = count.saturating_sub(1 + new_scroll);
-    acc_draw_hist_line(console, rows.saturating_sub(1), bottom_from_newest);
-}
-
-fn acc_newline(console: &Console) {
-    acc_curline_commit();
-    let (rows, _) = acc_grid(console);
-    let mut row = (ACC_ROW.load(Ordering::Relaxed) as usize).saturating_add(1);
-    if row >= rows {
-        acc_scroll(console);
-        row = rows - 1;
-    }
-    ACC_ROW.store(row as u64, Ordering::Relaxed);
-    ACC_COL.store(0, Ordering::Relaxed);
-}
-
-/// Place one printable character at the cursor and advance it. Long lines wrap
-/// to the next row; a full screen scrolls instead of overwriting the header.
-fn acc_putc(console: &Console, byte: u8) {
-    let (_, cols) = acc_grid(console);
-    let mut row = ACC_ROW.load(Ordering::Relaxed) as usize;
-    let mut col = ACC_COL.load(Ordering::Relaxed) as usize;
-    if col >= cols {
-        acc_newline(console);
-        row = ACC_ROW.load(Ordering::Relaxed) as usize;
-        col = ACC_COL.load(Ordering::Relaxed) as usize;
-    }
-    acc_curline_push(byte);
-    let glyph = core::str::from_utf8(core::slice::from_ref(&byte)).unwrap_or("?");
-    acc_text_2x(
-        console.address,
-        console.width,
-        console.height,
-        console.pitch,
-        console.pixel_format,
-        ACC_X + col.saturating_mul(ACC_CHAR_W),
-        ACC_Y + row.saturating_mul(ACC_LINE_H),
-        glyph,
-        0x60,
-        0xFF,
-        0x60,
-    );
-    ACC_COL.store((col + 1) as u64, Ordering::Relaxed);
-}
-
-/// ACC output is drawn in the QEMU framebuffer (and mirrored on serial). This
-/// is the only graphics the kernel exposes; kernel internals stay hidden and
-/// access is gated by the ACC auth token.
-fn acc_draw(text: &str) {
-    serial::write(text);
-    let Some(console) = acc_console() else {
-        return;
-    };
-    acc_frame(console);
-    acc_ensure_live(console);
-    for byte in text.bytes() {
-        match byte {
-            b'\n' => acc_newline(console),
-            b'\r' => ACC_COL.store(0, Ordering::Relaxed),
-            32..=126 => acc_putc(console, byte),
-            _ => {}
-        }
-    }
-}
-
-fn acc_prompt() {
-    serial::write("ACC> ");
-    let Some(console) = acc_console() else {
-        return;
-    };
-    acc_frame(console);
-    acc_ensure_live(console);
-    let (_, cols) = acc_grid(console);
-    if ACC_COL.load(Ordering::Relaxed) as usize + 5 > cols {
-        acc_newline(console);
-    }
-    let row = ACC_ROW.load(Ordering::Relaxed) as usize;
-    let col = ACC_COL.load(Ordering::Relaxed) as usize;
-    acc_text_2x(
-        console.address,
-        console.width,
-        console.height,
-        console.pitch,
-        console.pixel_format,
-        ACC_X + col.saturating_mul(ACC_CHAR_W),
-        ACC_Y + row.saturating_mul(ACC_LINE_H),
-        "ACC> ",
-        0xFF,
-        0xFF,
-        0x80,
-    );
-    ACC_COL.store((col + 5) as u64, Ordering::Relaxed);
-}
-
-fn acc_backspace() {
-    let Some(console) = acc_console() else {
-        return;
-    };
-    let (_, cols) = acc_grid(console);
-    let mut row = ACC_ROW.load(Ordering::Relaxed) as usize;
-    let mut col = ACC_COL.load(Ordering::Relaxed) as usize;
-    if col == 0 {
-        if row == 0 {
-            return;
-        }
-        row -= 1;
-        col = cols.saturating_sub(1);
-        ACC_ROW.store(row as u64, Ordering::Relaxed);
-    }
-    col -= 1;
-    ACC_COL.store(col as u64, Ordering::Relaxed);
-    acc_clear_cell(console, col, row);
-}
-
-fn acc_feed(byte: u8, line: &mut alloc::string::String, authenticated: &mut bool) {
-    match byte {
-        8 | 127 => {
-            if line.pop().is_some() {
-                acc_backspace();
-            }
-        }
-        10 | 13 => {
-            if let Some(console) = acc_console() {
-                acc_newline(console);
-            }
-            if !line.is_empty() {
-                if !*authenticated {
-                    if crate::alpha_cmd::acc_auth(line) {
-                        *authenticated = true;
-                        acc_draw("ACC authenticated\r\n");
-                    } else {
-                        acc_draw("ACC locked: authentication failed\r\n");
-                    }
-                    line.clear();
-                    acc_prompt();
-                    return;
-                }
-                if line.starts_with("pass ") {
-                    acc_draw(if crate::alpha_cmd::acc_change(line) {
-                        "password changed\r\n"
-                    } else {
-                        "password change failed: current password incorrect\r\n"
-                    });
-                    line.clear();
-                    acc_prompt();
-                    return;
-                }
-                match crate::alpha_cmd::dispatch(line) {
-                    Ok(out) => {
-                        if !out.is_empty() {
-                            acc_draw(&out);
-                            acc_draw("\r\n");
-                        }
-                    }
-                    Err(e) => {
-                        acc_draw("ERR: ");
-                        acc_draw(e);
-                        acc_draw("\r\n");
-                    }
-                }
-                line.clear();
-            }
-            acc_prompt();
-        }
-        32..=126 => {
-            line.push(byte as char);
-            acc_draw(&alloc::string::String::from(byte as char));
-        }
-        _ => {}
-    }
-}
-
 #[unsafe(no_mangle)]
 extern "C" fn kmain() -> ! {
     if !BASE_REVISION.is_supported() {
@@ -2578,7 +2048,7 @@ extern "C" fn kmain() -> ! {
 
     clear_screen(address, width, height, pitch, pixel_format);
     if syscall::SYSCALLS.len() != syscall::SYSCALL_COUNT
-        || syscall::dispatch(syscall::SyscallId::GetAbiVersion as u64, [0; 6]).value != 0x0001_0004
+        || syscall::dispatch(syscall::SyscallId::GetAbiVersion as u64, [0; 6]).value != 0x0001_0005
     {
         halt();
     }
@@ -2624,17 +2094,12 @@ extern "C" fn kmain() -> ! {
     input::set_foreground_target(Some(USER_INPUT_TARGET));
     interrupts::enable_interrupts();
 
-    // ACC starts automatically at boot. The terminal is ready on COM1 and in
-    // the QEMU framebuffer while the remaining self-tests finish, and it is
-    // always auth-gated.
+    // Self-tests report on serial only; the kernel never draws text or
+    // graphics into the framebuffer. The C .alphx ACC app owns the display.
     serial::init();
-    acc_draw("\r\n=== AlphaOS ACC Terminal ===\r\n");
-    acc_draw("Loading ACC - starting services...\r\n");
-    acc_draw("ACC locked: send 'auth <token>' to unlock.\r\n");
-    let mut line = alloc::string::String::new();
-    let mut acc_authenticated = false;
 
-    // M10 self-test: mount NTFS, then exercise WAL-backed write/read/delete.
+    // M10 self-test: mount NTFS, seed protected MSD root (including acc.alphx),
+    // then exercise WAL-backed write/read/delete.
     match crate::ntfs::mount_read_write() {
         Ok(()) => {
             crate::ntfs::seed_msd_root();
@@ -2650,67 +2115,12 @@ extern "C" fn kmain() -> ! {
     });
     m12_self_test();
 
-    // ACC input loop (started above, runs invisibly as the kernel's console).
-    acc_prompt();
-    loop {
-        if let Some(b) = serial::try_get_byte() {
-            acc_feed(b, &mut line, &mut acc_authenticated);
-        }
-        if let Some(event) = input::dequeue_for(USER_INPUT_TARGET) {
-            // Up/Down scroll through ACC output history.
-            if event.event_type == syscall::INPUT_EVENT_KEY
-                && (event.value == syscall::KEY_EVENT_PRESS
-                    || event.value == syscall::KEY_EVENT_REPEAT)
-            {
-                match event.code as u32 {
-                    c if c == syscall::KeyCode::Up as u32 => {
-                        acc_scroll_up();
-                        continue;
-                    }
-                    c if c == syscall::KeyCode::Down as u32 => {
-                        acc_scroll_down();
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            // Function keys are ACC shortcuts (F1 help, F2 dir, F3 clear,
-            // F4 services, F5 process list, F6 network, F7 filesystem info,
-            // F8 password help, F9 memory, F10 update, F11 aliases, F12 sysinfo).
-            if event.event_type == syscall::INPUT_EVENT_KEY
-                && event.value == syscall::KEY_EVENT_PRESS
-            {
-                let shortcut = match event.code as u32 {
-                    c if c == syscall::KeyCode::F1 as u32 => Some("help"),
-                    c if c == syscall::KeyCode::F2 as u32 => Some("dir"),
-                    c if c == syscall::KeyCode::F3 as u32 => Some("wipe"),
-                    c if c == syscall::KeyCode::F4 as u32 => Some("svc"),
-                    c if c == syscall::KeyCode::F5 as u32 => Some("tasks"),
-                    c if c == syscall::KeyCode::F6 as u32 => Some("probe"),
-                    c if c == syscall::KeyCode::F7 as u32 => Some("freespace"),
-                    c if c == syscall::KeyCode::F8 as u32 => Some("pass"),
-                    c if c == syscall::KeyCode::F9 as u32 => Some("meminfo"),
-                    c if c == syscall::KeyCode::F10 as u32 => Some("update"),
-                    c if c == syscall::KeyCode::F11 as u32 => Some("aliases"),
-                    c if c == syscall::KeyCode::F12 as u32 => Some("sysinfo"),
-                    _ => None,
-                };
-                if let Some(command) = shortcut {
-                    if acc_authenticated {
-                        match crate::alpha_cmd::dispatch(command) {
-                            Ok(out) => acc_draw(&out),
-                            Err(e) => { acc_draw("ERR: "); acc_draw(e); }
-                        }
-                        acc_draw("\r\nACC> ");
-                    }
-                    continue;
-                }
-            }
-            if let Some(ch) = keyboard::event_to_ascii(&event) {
-                acc_feed(ch, &mut line, &mut acc_authenticated);
-            }
-        }
+    if !queue_acc_app() {
+        serial::write("ACC .alphx launch failed\r\n");
+        halt();
     }
+    kernel_run_loop();
+    halt();
 }
 
 fn device_list(entries: u64, capacity: u64) -> syscall::SyscallResult {
@@ -4806,6 +4216,70 @@ fn queue_init_process() -> bool {
             waited: false,
         };
         let name = b"/sbin/init";
+        PROC_NAMES[slot][..name.len()].copy_from_slice(name);
+        PROC_NAME_LENS[slot] = name.len();
+        core::ptr::addr_of_mut!(SCHEDULER_CURSOR)
+            .write_volatile((slot + MAX_SPAWNED - 1) % MAX_SPAWNED);
+    }
+    unlock_kernel();
+    true
+}
+
+/// Launch the C-compiled `.alphx` ACC terminal as a ring-3 process.
+/// It owns all terminal UI; the kernel only supplies hardware/FS syscalls.
+fn queue_acc_app() -> bool {
+    let mut image = crate::alphx::ACC_ALPHX.to_vec();
+    if crate::ntfs::is_mounted() {
+        if let Ok((n, _)) = crate::ntfs::read_at("/msd/alphaOS/Root/acc.alphx", 0, &mut image) {
+            if n < 64 {
+                image = crate::alphx::ACC_ALPHX.to_vec();
+            } else {
+                image.truncate(n);
+            }
+        }
+    }
+    let Ok(elf_image) = crate::alphx::payload(&image) else {
+        return false;
+    };
+    let Ok((entry, address_space_root)) = load_user_elf_image(elf_image) else {
+        return false;
+    };
+
+    lock_kernel();
+    let Some(slot) = (0..MAX_SPAWNED).find(|&index| unsafe { !SPAWNED[index].used }) else {
+        unlock_kernel();
+        let _ = unsafe { free_user_address_space(address_space_root) };
+        return false;
+    };
+    let pid = NEXT_SPAWN_PID.fetch_add(1, Ordering::Relaxed);
+    unsafe {
+        SPAWNED[slot] = SpawnedProc {
+            used: true,
+            pid,
+            parent_pid: 0,
+            exited: false,
+            exit_code: 0,
+            ready: true,
+            blocked: false,
+            entry,
+            address_space_root,
+            heap_next: USER_STACK_TOP,
+            context: UserContext::empty(),
+            context_valid: false,
+            scheduler_test: false,
+            preemption_test: false,
+            fpu_test: false,
+            user_fault_test: false,
+            fault_survivor_test: false,
+            init_process: false,
+            ipc_test_process: false,
+            memory_test_process: false,
+            storage_test_process: false,
+            wait_pid: 0,
+            wait_status_ptr: 0,
+            waited: false,
+        };
+        let name = b"/msd/alphaOS/Root/acc.alphx";
         PROC_NAMES[slot][..name.len()].copy_from_slice(name);
         PROC_NAME_LENS[slot] = name.len();
         core::ptr::addr_of_mut!(SCHEDULER_CURSOR)
@@ -8481,6 +7955,18 @@ extern "C" fn syscall_dispatch(
         Some(syscall::SyscallId::KPowerSuspend) => sc_kpower_suspend(arg0),
         Some(syscall::SyscallId::KSyscallCount) => sc_ksyscall_count(),
         Some(syscall::SyscallId::KMilestoneCheck) => sc_kmilestone_check(),
+        Some(syscall::SyscallId::AccFbInfo) => acc_app::sc_acc_fb_info(arg0),
+        Some(syscall::SyscallId::AccFbFill) => {
+            acc_app::sc_acc_fb_fill(arg0, arg1, arg2, arg3, arg4)
+        }
+        Some(syscall::SyscallId::AccFbBlit) => {
+            acc_app::sc_acc_fb_blit(arg0, arg1, arg2, arg3, arg4)
+        }
+        Some(syscall::SyscallId::AccAuth) => acc_app::sc_acc_auth(arg0, arg1),
+        Some(syscall::SyscallId::AccPassChange) => acc_app::sc_acc_pass_change(arg0, arg1),
+        Some(syscall::SyscallId::AccCommand) => {
+            acc_app::sc_acc_command(arg0, arg1, arg2, arg3)
+        }
         Some(_) => syscall_error(syscall::ENOSYS),
         None => syscall_error(syscall::ENOSYS),
     }
