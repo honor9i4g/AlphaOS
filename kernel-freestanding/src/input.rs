@@ -32,8 +32,8 @@ impl EventQueue {
 
         let packed = u64::from(event.event_type)
             | (u64::from(event.code) << 16)
-            | (u64::from(event.value as u8) << 32)
-            | (u64::from(event.modifiers as u8) << 40);
+            | (u64::from(event.value as u16) << 32)
+            | (u64::from(event.modifiers as u16) << 48);
         self.slots[tail].store(packed, Ordering::Relaxed);
         self.tail.store(next, Ordering::Release);
         true
@@ -58,8 +58,8 @@ impl EventQueue {
         Some(InputEvent {
             event_type: packed as u16,
             code: (packed >> 16) as u16,
-            value: ((packed >> 32) as u8 as i8) as i32,
-            modifiers: (packed >> 40) as u8 as u32,
+            value: ((packed >> 32) as u16 as i16) as i32,
+            modifiers: (packed >> 48) as u16 as u32,
             reserved: 0,
         })
     }

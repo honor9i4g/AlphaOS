@@ -12,8 +12,8 @@
 pub mod wincompat;
 
 pub const SYSCALL_ABI_MAJOR: u16 = 1;
-pub const SYSCALL_ABI_MINOR: u16 = 5;
-pub const SYSCALL_COUNT: usize = 506;
+pub const SYSCALL_ABI_MINOR: u16 = 6;
+pub const SYSCALL_COUNT: usize = 510;
 
 pub const EPERM: u64 = 1;
 pub const ENOENT: u64 = 2;
@@ -56,6 +56,12 @@ pub const DEVICE_KIND_DISPLAY: u32 = 2;
 
 pub const INPUT_EVENT_SYN: u16 = 0;
 pub const INPUT_EVENT_KEY: u16 = 1;
+pub const INPUT_EVENT_MOUSE: u16 = 2;
+pub const MOUSE_MOTION_X: u16 = 1;
+pub const MOUSE_MOTION_Y: u16 = 2;
+pub const MOUSE_BUTTON_LEFT: u16 = 3;
+pub const MOUSE_BUTTON_RIGHT: u16 = 4;
+pub const MOUSE_BUTTON_MIDDLE: u16 = 5;
 pub const INPUT_SYN_DROPPED: u16 = 1;
 pub const INPUT_MODIFIER_SHIFT: u32 = 1 << 0;
 pub const INPUT_MODIFIER_CONTROL: u32 = 1 << 1;
@@ -845,6 +851,11 @@ pub enum SyscallId {
     AccAuth = 503,
     AccPassChange = 504,
     AccCommand = 505,
+    // M14 GUI desktop kernel graphics/pointer services.
+    GfxPresent = 506,
+    GfxStats = 507,
+    GfxMouseInfo = 508,
+    GfxSetCursor = 509,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4406,6 +4417,34 @@ pub const SYSCALLS: [SyscallInfo; SYSCALL_COUNT] = [
         argument_count: 4,
         arguments: ["cmd_ptr", "cmd_len", "out_ptr", "out_cap", "", ""],
     },
+    SyscallInfo {
+        id: SyscallId::GfxPresent,
+        name: "gfx_present",
+        category: SyscallCategory::Device,
+        argument_count: 5,
+        arguments: ["pixels_ptr", "x", "y", "w", "h", ""],
+    },
+    SyscallInfo {
+        id: SyscallId::GfxStats,
+        name: "gfx_stats",
+        category: SyscallCategory::Device,
+        argument_count: 1,
+        arguments: ["stats_ptr", "", "", "", "", ""],
+    },
+    SyscallInfo {
+        id: SyscallId::GfxMouseInfo,
+        name: "gfx_mouse_info",
+        category: SyscallCategory::Device,
+        argument_count: 1,
+        arguments: ["event_ptr", "", "", "", "", ""],
+    },
+    SyscallInfo {
+        id: SyscallId::GfxSetCursor,
+        name: "gfx_set_cursor",
+        category: SyscallCategory::Device,
+        argument_count: 3,
+        arguments: ["x", "y", "visible", "", "", ""],
+    },
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4519,7 +4558,7 @@ mod tests {
     fn get_abi_version_returns_major_minor_pair() {
         let result = dispatch(SyscallId::GetAbiVersion as u64, [0; 6]);
 
-        assert_eq!(result.value, 0x0001_0005);
+        assert_eq!(result.value, 0x0001_0006);
         assert_eq!(result.error, 0);
     }
 

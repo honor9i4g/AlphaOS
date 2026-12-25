@@ -5,6 +5,7 @@ const IDT_ENTRIES: usize = 256;
 const EXCEPTION_COUNT: usize = 32;
 const TIMER_VECTOR: usize = 0x20;
 const KEYBOARD_VECTOR: usize = 0x21;
+const MOUSE_VECTOR: usize = 0x2C; // slave PIC base 0x28 + IRQ4
 const TASK_STATE_SELECTOR: u16 = 0x28;
 const INTERRUPT_STACK_SIZE: usize = 16 * 1024;
 const DOUBLE_FAULT_STACK_SIZE: usize = 16 * 1024;
@@ -245,6 +246,17 @@ global_asm!(
     "mov r9, cr2",
     "call exception_dispatch",
     "jmp kernel_exit_resume",
+    ".macro UNEXPECTED_IRQ num",
+    ".global unexpected_irq_\\num",
+    "unexpected_irq_\\num:",
+    "push 0",
+    "push \\num",
+    "jmp exception_common",
+    ".endm",
+    "UNEXPECTED_IRQ 0x20", "UNEXPECTED_IRQ 0x21", "UNEXPECTED_IRQ 0x22", "UNEXPECTED_IRQ 0x23",
+    "UNEXPECTED_IRQ 0x24", "UNEXPECTED_IRQ 0x25", "UNEXPECTED_IRQ 0x26", "UNEXPECTED_IRQ 0x27",
+    "UNEXPECTED_IRQ 0x28", "UNEXPECTED_IRQ 0x29", "UNEXPECTED_IRQ 0x2a", "UNEXPECTED_IRQ 0x2b",
+    "UNEXPECTED_IRQ 0x2c", "UNEXPECTED_IRQ 0x2d", "UNEXPECTED_IRQ 0x2e", "UNEXPECTED_IRQ 0x2f",
     ".global unexpected_interrupt_stub",
     "unexpected_interrupt_stub:",
     "push 0",
@@ -289,6 +301,8 @@ global_asm!(
     "iretq",
     "1: jmp kernel_exit_resume",
     "IRQ_STUB keyboard_irq_stub, keyboard_irq_handler",
+    "IRQ_STUB mouse_irq_stub, mouse_irq_handler",
+    "IRQ_STUB cascade_irq_stub, cascade_irq_handler",
     ".section .rodata",
     ".global exception_stub_table",
     "exception_stub_table:",
@@ -306,6 +320,24 @@ unsafe extern "C" {
     fn load_gdt_and_segments(table: *const DescriptorTablePointer);
     fn timer_irq_stub();
     fn keyboard_irq_stub();
+    fn mouse_irq_stub();
+    fn cascade_irq_stub();
+    fn unexpected_irq_0x20();
+    fn unexpected_irq_0x21();
+    fn unexpected_irq_0x22();
+    fn unexpected_irq_0x23();
+    fn unexpected_irq_0x24();
+    fn unexpected_irq_0x25();
+    fn unexpected_irq_0x26();
+    fn unexpected_irq_0x27();
+    fn unexpected_irq_0x28();
+    fn unexpected_irq_0x29();
+    fn unexpected_irq_0x2a();
+    fn unexpected_irq_0x2b();
+    fn unexpected_irq_0x2c();
+    fn unexpected_irq_0x2d();
+    fn unexpected_irq_0x2e();
+    fn unexpected_irq_0x2f();
     fn unexpected_interrupt_stub();
     static exception_stub_table: [u64; EXCEPTION_COUNT];
 }
@@ -358,9 +390,8 @@ pub fn initialize(
         initialize_idt();
         remap_pic();
         initialize_pit();
-        // Unmask IRQ0 (timer) and IRQ1 (PS/2 keyboard). The keyboard IRQ is
-        // required for ACC terminal input; leaving it masked makes typing a
-        // no-op even though the PS/2 controller initialized successfully.
+        // Unmask IRQ0 (timer) and IRQ1 (PS/2 keyboard) only. Slave cascade
+        // and mouse IRQ12 are enabled later, after the mouse is initialized.
         outb(0x21, 0xFC);
         outb(0xA1, 0xFF);
     }
@@ -385,12 +416,28 @@ unsafe fn initialize_idt() {
             };
             idt.add(vector).write_volatile(entry);
         }
+        let unexpected_irqs: [unsafe extern "C" fn(); 16] = [
+            unexpected_irq_0x20, unexpected_irq_0x21, unexpected_irq_0x22, unexpected_irq_0x23,
+            unexpected_irq_0x24, unexpected_irq_0x25, unexpected_irq_0x26, unexpected_irq_0x27,
+            unexpected_irq_0x28, unexpected_irq_0x29, unexpected_irq_0x2a, unexpected_irq_0x2b,
+            unexpected_irq_0x2c, unexpected_irq_0x2d, unexpected_irq_0x2e, unexpected_irq_0x2f,
+        ];
+        for (index, stub) in unexpected_irqs.iter().enumerate() {
+            idt.add(0x20 + index)
+                .write_volatile(IdtEntry::interrupt_gate(*stub as *const () as u64));
+        }
         idt.add(TIMER_VECTOR)
             .write_volatile(IdtEntry::interrupt_gate(timer_irq_stub as *const () as u64));
         idt.add(KEYBOARD_VECTOR)
             .write_volatile(IdtEntry::interrupt_gate(
                 keyboard_irq_stub as *const () as u64,
             ));
+        idt.add(MOUSE_VECTOR)
+            .write_volatile(IdtEntry::interrupt_gate(mouse_irq_stub as *const () as u64));
+        // Spurious cascade IRQ2 (slave has no pending interrupt): acknowledge
+        // the master PIC and return without touching the slave.
+        idt.add(0x22)
+            .write_volatile(IdtEntry::interrupt_gate(cascade_irq_stub as *const () as u64));
     }
 
     let idt_pointer = DescriptorTablePointer {
@@ -457,6 +504,21 @@ pub fn keyboard_irq_count() -> u64 {
     KEYBOARD_IRQ_COUNT.load(Ordering::Acquire)
 }
 
+static MOUSE_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
+
+pub fn mouse_irq_count() -> u64 {
+    MOUSE_IRQ_COUNT.load(Ordering::Acquire)
+}
+
+pub fn record_mouse_irq() -> u64 {
+    MOUSE_IRQ_COUNT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn cascade_irq_handler() {
+    end_of_interrupt(2);
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn timer_irq_dispatch(frame: *const TimerInterruptFrame) -> u64 {
     TIMER_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -487,6 +549,14 @@ pub fn enable_keyboard_irq() {
 /// Enable maskable interrupts globally (set IF). The bootloader enters the
 /// kernel with IF cleared, so without this no IRQ — including keyboard IRQ1 —
 /// can ever be delivered while the kernel is running.
+/// Enable slave cascade IRQ2 and PS/2 mouse IRQ12 after mouse init.
+pub fn enable_mouse_irq() {
+    unsafe {
+        outb(0x21, inb(0x21) & !0x04);
+        outb(0xA1, inb(0xA1) & !0x10);
+    }
+}
+
 pub fn enable_interrupts() {
     unsafe {
         asm!("sti", options(nomem, nostack, preserves_flags));

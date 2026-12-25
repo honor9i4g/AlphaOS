@@ -10,6 +10,7 @@ mod interrupts;
 mod keyboard;
 mod partition;
 mod ps2;
+mod ps2_mouse;
 mod storage;
 mod ntfs;
 mod ntfs_journal;
@@ -2048,7 +2049,7 @@ extern "C" fn kmain() -> ! {
 
     clear_screen(address, width, height, pitch, pixel_format);
     if syscall::SYSCALLS.len() != syscall::SYSCALL_COUNT
-        || syscall::dispatch(syscall::SyscallId::GetAbiVersion as u64, [0; 6]).value != 0x0001_0005
+        || syscall::dispatch(syscall::SyscallId::GetAbiVersion as u64, [0; 6]).value != 0x0001_0006
     {
         halt();
     }
@@ -2091,6 +2092,9 @@ extern "C" fn kmain() -> ! {
         );
         halt();
     }
+    if crate::ps2_mouse::initialize() {
+        interrupts::enable_mouse_irq();
+    }
     input::set_foreground_target(Some(USER_INPUT_TARGET));
     interrupts::enable_interrupts();
 
@@ -2115,8 +2119,8 @@ extern "C" fn kmain() -> ! {
     });
     m12_self_test();
 
-    if !queue_acc_app() {
-        serial::write("ACC .alphx launch failed\r\n");
+    if !queue_gui1() {
+        serial::write("GUI1 .alphx launch failed\r\n");
         halt();
     }
     kernel_run_loop();
@@ -4225,12 +4229,13 @@ fn queue_init_process() -> bool {
     true
 }
 
-/// Launch the C-compiled `.alphx` ACC terminal as a ring-3 process.
-/// It owns all terminal UI; the kernel only supplies hardware/FS syscalls.
-fn queue_acc_app() -> bool {
-    let mut image = crate::alphx::ACC_ALPHX.to_vec();
+/// Launch the C-compiled `gui1.alphx` desktop subsystem as a ring-3 process.
+/// It owns all graphics/window/terminal UI; the kernel only supplies raw
+/// framebuffer and input syscalls.
+fn queue_gui1() -> bool {
+    let mut image = crate::alphx::GUI1_ALPHX.to_vec();
     if crate::ntfs::is_mounted() {
-        if let Ok((n, _)) = crate::ntfs::read_at("/msd/alphaOS/Root/acc.alphx", 0, &mut image) {
+        if let Ok((n, _)) = crate::ntfs::read_at("/msd/alphaOS/Root/gui1.alphx", 0, &mut image) {
             if n < 64 {
                 image = crate::alphx::ACC_ALPHX.to_vec();
             } else {
@@ -4279,7 +4284,7 @@ fn queue_acc_app() -> bool {
             wait_status_ptr: 0,
             waited: false,
         };
-        let name = b"/msd/alphaOS/Root/acc.alphx";
+        let name = b"/msd/alphaOS/Root/gui1.alphx";
         PROC_NAMES[slot][..name.len()].copy_from_slice(name);
         PROC_NAME_LENS[slot] = name.len();
         core::ptr::addr_of_mut!(SCHEDULER_CURSOR)
@@ -7966,6 +7971,14 @@ extern "C" fn syscall_dispatch(
         Some(syscall::SyscallId::AccPassChange) => acc_app::sc_acc_pass_change(arg0, arg1),
         Some(syscall::SyscallId::AccCommand) => {
             acc_app::sc_acc_command(arg0, arg1, arg2, arg3)
+        }
+        Some(syscall::SyscallId::GfxPresent) => {
+            acc_app::sc_gfx_present(arg0, arg1, arg2, arg3, arg4)
+        }
+        Some(syscall::SyscallId::GfxStats) => acc_app::sc_gfx_stats(arg0),
+        Some(syscall::SyscallId::GfxMouseInfo) => acc_app::sc_gfx_mouse_info(arg0),
+        Some(syscall::SyscallId::GfxSetCursor) => {
+            acc_app::sc_gfx_set_cursor(arg0, arg1, arg2)
         }
         Some(_) => syscall_error(syscall::ENOSYS),
         None => syscall_error(syscall::ENOSYS),

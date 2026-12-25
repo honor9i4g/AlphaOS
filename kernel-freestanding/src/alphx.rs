@@ -11,6 +11,8 @@ pub const ALPHX_MAGIC: &[u8; 5] = b"ALPHX";
 pub const ALPHX_VERSION: u32 = 2;
 /// Embedded C ACC terminal app, built by tools/build_acc_alphx.ps1.
 pub const ACC_ALPHX: &[u8] = include_bytes!("../../apps/acc/acc.alphx");
+/// Embedded C GUI1 desktop subsystem, built by tools/build_gui1.ps1.
+pub const GUI1_ALPHX: &[u8] = include_bytes!("../../apps/gui1/gui1.alphx");
 
 pub fn payload(image: &[u8]) -> Result<&[u8], u64> {
     if image.len() < ALPHX_HEADER_SIZE {

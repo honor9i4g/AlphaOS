@@ -87,6 +87,7 @@ pub fn sc_acc_fb_fill(x: u64, y: u64, w: u64, h: u64, rgb: u64) -> syscall::Sysc
             crate::write_pixel(address, width, height, pitch, format, px, py, red, green, blue);
         }
     }
+    GFX_FILLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     syscall::SyscallResult::success(0)
 }
 
@@ -133,6 +134,7 @@ pub fn sc_acc_fb_blit(
             );
         }
     }
+    GFX_BLITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     syscall::SyscallResult::success(0)
 }
 
@@ -186,4 +188,99 @@ pub fn sc_acc_command(
         Ok(n) => syscall::SyscallResult::success(n),
         Err(e) => crate::syscall_error(e),
     }
+}
+
+// ---- M14 kernel graphics/pointer stats -----------------------------------
+static GFX_FILLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static GFX_BLITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static GFX_PRESENTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static GFX_CURSOR_X: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static GFX_CURSOR_Y: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static GFX_CURSOR_VISIBLE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[repr(C)]
+struct GfxStats {
+    width: u64,
+    height: u64,
+    pitch: u64,
+    fills: u64,
+    blits: u64,
+    presents: u64,
+    mouse_packets: u64,
+    mouse_irqs: u64,
+    key_irqs: u64,
+    cursor_x: u64,
+    cursor_y: u64,
+    cursor_visible: u64,
+}
+
+#[repr(C)]
+struct GfxMouseInfo {
+    ready: u64,
+    packets: u64,
+    buttons: u64,
+    irqs: u64,
+}
+
+fn copy_struct<T>(dst: u64, value: &T) -> syscall::SyscallResult {
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            core::ptr::addr_of!(*value).cast::<u8>(),
+            core::mem::size_of::<T>(),
+        )
+    };
+    match crate::sc_copy_to_user(dst, core::mem::size_of::<T>() as u64, bytes) {
+        Ok(_) => syscall::SyscallResult::success(0),
+        Err(e) => crate::syscall_error(e),
+    }
+}
+
+pub fn sc_gfx_present(ptr: u64, x: u64, y: u64, w: u64, h: u64) -> syscall::SyscallResult {
+    let res = sc_acc_fb_blit(ptr, x, y, w, h);
+    if res.value == 0 && res.error == 0 {
+        GFX_PRESENTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    res
+}
+
+pub fn sc_gfx_stats(ptr: u64) -> syscall::SyscallResult {
+    use core::sync::atomic::Ordering;
+    let (_, width, height, pitch, _) = match framebuffer_params() {
+        Some(p) => p,
+        None => return crate::syscall_error(syscall::ENODEV),
+    };
+    let stats = GfxStats {
+        width: width as u64,
+        height: height as u64,
+        pitch: pitch as u64,
+        fills: GFX_FILLS.load(Ordering::Relaxed),
+        blits: GFX_BLITS.load(Ordering::Relaxed),
+        presents: GFX_PRESENTS.load(Ordering::Relaxed),
+        mouse_packets: crate::ps2_mouse::MOUSE_PACKETS.load(Ordering::Relaxed),
+        mouse_irqs: crate::interrupts::mouse_irq_count(),
+        key_irqs: crate::interrupts::keyboard_irq_count(),
+        cursor_x: GFX_CURSOR_X.load(Ordering::Relaxed),
+        cursor_y: GFX_CURSOR_Y.load(Ordering::Relaxed),
+        cursor_visible: GFX_CURSOR_VISIBLE.load(Ordering::Relaxed),
+    };
+    copy_struct(ptr, &stats)
+}
+
+pub fn sc_gfx_mouse_info(ptr: u64) -> syscall::SyscallResult {
+    use core::sync::atomic::Ordering;
+    let info = GfxMouseInfo {
+        ready: u64::from(crate::ps2_mouse::is_ready()),
+        packets: crate::ps2_mouse::MOUSE_PACKETS.load(Ordering::Relaxed),
+        buttons: u64::from(crate::ps2_mouse::MOUSE_BUTTONS.load(Ordering::Relaxed)),
+        irqs: crate::interrupts::mouse_irq_count(),
+    };
+    copy_struct(ptr, &info)
+}
+
+pub fn sc_gfx_set_cursor(x: u64, y: u64, visible: u64) -> syscall::SyscallResult {
+    use core::sync::atomic::Ordering;
+    GFX_CURSOR_X.store(x, Ordering::Relaxed);
+    GFX_CURSOR_Y.store(y, Ordering::Relaxed);
+    GFX_CURSOR_VISIBLE.store(visible, Ordering::Relaxed);
+    syscall::SyscallResult::success(0)
 }
