@@ -26,6 +26,9 @@ dd if=/mnt/c/Users/ITO-ICI-2/Downloads/AlphaOS/test_ntfs.img of=`$W/disk.raw bs=
 echo IMAGE_READY
 "@
 Set-Content "$work\make.sh" $mk
+# M16: stage the complete OS tree into the protected NTFS system root first.
+& "$PSScriptRoot\stage_ntfs_root.ps1"
+
 $mkUnix = (wsl -e wslpath -u "$work\make.sh").Trim()
 wsl -e sh $mkUnix
 Copy-Item "$work\disk.raw" "$repo\alphaos-ntfs.img" -Force

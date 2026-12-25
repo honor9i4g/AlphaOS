@@ -72,6 +72,9 @@
 #define APP_ACC 0
 #define APP_FILES 1
 #define APP_TASKS 2
+#define SW 1280u
+#define SH 800u
+#define MOUSE_SCALE 2
 #define MENU_NONE 0
 #define MENU_START 1
 #define MENU_APPS 2
@@ -101,10 +104,17 @@ static void redraw_screen(void);
 static long sys6(long id, long a0, long a1, long a2, long a3, long a4, long a5);
 
 static struct AccFbInfo fb;
+/* Software double buffer: all drawing happens here, dirty rect is presented
+ * once per event — no flicker, no cursor trails. */
+static unsigned char screen[SW * SH * 4];
+static unsigned int dirty_x0 = SW, dirty_y0 = SH, dirty_x1 = 0, dirty_y1 = 0;
+static int cursor_on = 0;
+static long cursor_px = -1, cursor_py = -1;
 static unsigned char rowbuf[ROW_W * LINE_H * 4];
 static unsigned char panelbuf[PANEL_W * 16 * 4];
 static unsigned char titlebuf[1280 * 16 * 4];
 static unsigned char menubuf[MENU_W * 16 * 4];
+static unsigned char btnbuf[64 * 16 * 4];
 static unsigned char cursor_buf[16 * 16 * 4];
 static char live_rows[MAX_ROWS][LINE_CAP];
 static char view_rows[MAX_ROWS][LINE_CAP];
@@ -154,13 +164,80 @@ static inline long sys6(long id, long a0, long a1, long a2,
     return ret;
 }
 
+static void mark_dirty(unsigned int x, unsigned int y,
+                       unsigned int w, unsigned int h) {
+    unsigned int x1 = x + w, y1 = y + h;
+    if (x1 > SW) x1 = SW;
+    if (y1 > SH) y1 = SH;
+    if (x < dirty_x0) dirty_x0 = x;
+    if (y < dirty_y0) dirty_y0 = y;
+    if (x1 > dirty_x1) dirty_x1 = x1;
+    if (y1 > dirty_y1) dirty_y1 = y1;
+}
+
+static void present_rect(unsigned int x, unsigned int y,
+                         unsigned int w, unsigned int h, const unsigned char *px) {
+    if (w == 0 || h == 0) return;
+    sys6(SYS_GFX_PRESENT, (long)px, (long)x, (long)y, (long)w, (long)h, 0);
+}
+
+/* Present dirty desktop region plus the software cursor overlay. */
+static void present_changes(void) {
+    if (cursor_on && cursor_px >= 0) {
+        unsigned int cx = (unsigned int)cursor_px, cy = (unsigned int)cursor_py;
+        for (unsigned int r = 0; r < 14; r++)
+            for (unsigned int c = 0; c < 12; c++) {
+                unsigned int si = ((cy + r) * SW + (cx + c)) * 4;
+                unsigned int ci = (r * 12 + c) * 4;
+                cursor_buf[ci] = screen[si]; cursor_buf[ci + 1] = screen[si + 1];
+                cursor_buf[ci + 2] = screen[si + 2]; cursor_buf[ci + 3] = 0xFF;
+            }
+        present_rect(cx, cy, 12, 14, cursor_buf);
+    }
+    if (dirty_x1 > dirty_x0 && dirty_y1 > dirty_y0) {
+        unsigned int x = dirty_x0, y = dirty_y0;
+        unsigned int w = dirty_x1 - x, h = dirty_y1 - y;
+        present_rect(x, y, w, h, &screen[(y * SW + x) * 4]);
+        dirty_x0 = SW; dirty_y0 = SH; dirty_x1 = 0; dirty_y1 = 0;
+    }
+    long x = mouse_x, y = mouse_y;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x + 12 > (long)fb.width) x = (long)fb.width - 12;
+    if (y + 14 > (long)fb.height) y = (long)fb.height - 14;
+    sys6(SYS_GFX_SET_CURSOR, x, y, 1, 0, 0, 0);
+    cursor_px = x; cursor_py = y; cursor_on = 1;
+    present_rect((unsigned int)x, (unsigned int)y, 12, 14, cursor_buf);
+}
+
 static void fill_rect(unsigned int x, unsigned int y,
                       unsigned int w, unsigned int h, uint32_t rgb) {
-    sys6(SYS_ACC_FB_FILL, (long)x, (long)y, (long)w, (long)h, (long)rgb, 0);
+    if (x >= SW || y >= SH) return;
+    if (x + w > SW) w = SW - x;
+    if (y + h > SH) h = SH - y;
+    for (unsigned int py = y; py < y + h; py++)
+        for (unsigned int px = x; px < x + w; px++) {
+            unsigned int i = (py * SW + px) * 4;
+            screen[i] = (unsigned char)((rgb >> 16) & 0xFF);
+            screen[i + 1] = (unsigned char)((rgb >> 8) & 0xFF);
+            screen[i + 2] = (unsigned char)(rgb & 0xFF);
+            screen[i + 3] = 0xFF;
+        }
+    mark_dirty(x, y, w, h);
 }
 static void blit(unsigned int x, unsigned int y,
                  unsigned int w, unsigned int h, const unsigned char *px) {
-    sys6(SYS_GFX_PRESENT, (long)px, (long)x, (long)y, (long)w, (long)h, 0);
+    if (x >= SW || y >= SH) return;
+    if (x + w > SW) w = SW - x;
+    if (y + h > SH) h = SH - y;
+    for (unsigned int row = 0; row < h; row++)
+        for (unsigned int col = 0; col < w; col++) {
+            unsigned int si = ((y + row) * SW + (x + col)) * 4;
+            unsigned int pi = (row * w + col) * 4;
+            screen[si] = px[pi]; screen[si + 1] = px[pi + 1];
+            screen[si + 2] = px[pi + 2]; screen[si + 3] = 0xFF;
+        }
+    mark_dirty(x, y, w, h);
 }
 static void put_px(unsigned char *buf, unsigned int stride, unsigned int cap,
                    unsigned int x, unsigned int y, uint32_t rgb) {
@@ -244,7 +321,7 @@ static void draw_taskbar(void) {
     strcat_s(clock, sizeof(clock), m);
     unsigned int cx = panel_x + pw - (strlen(clock) * CHAR_W + 16u);
     text_into(panelbuf, PANEL_W, sizeof(panelbuf), cx - panel_x, clock, TEXT_CYAN);
-    blit(panel_x, panel_y + 4, pw, 16, panelbuf);
+    blit(panel_x, panel_y + 4, PANEL_W, 16, panelbuf);
 }
 
 /* ---- Menus ----------------------------------------------------------- */
@@ -272,6 +349,9 @@ static void draw_menu(void) {
         for (unsigned int i = 0; i < 5; i++) {
             unsigned int y = my + 28u + i * 24u;
             fill_rect(mx + 4, y - 2, MENU_W - 8, 20, PANEL_BG);
+            for (unsigned int j = 0; j < MENU_W * 16 * 4; j += 4) {
+                menubuf[j] = 0x16; menubuf[j + 1] = 0x22; menubuf[j + 2] = 0x38; menubuf[j + 3] = 0xFF;
+            }
             text_into(menubuf, MENU_W, sizeof(menubuf), 12u, start_items[i], TEXT_CYAN);
             blit(mx, y, MENU_W, 16, menubuf);
         }
@@ -279,19 +359,22 @@ static void draw_menu(void) {
         for (unsigned int a = 0; a < APP_COUNT; a++) {
             unsigned int y = my + 28u + a * 24u;
             fill_rect(mx + 4, y - 2, MENU_W - 8, 20, PANEL_BG);
+            for (unsigned int j = 0; j < MENU_W * 16 * 4; j += 4) {
+                menubuf[j] = 0x16; menubuf[j + 1] = 0x22; menubuf[j + 2] = 0x38; menubuf[j + 3] = 0xFF;
+            }
             char entry[64] = "";
             strcat_s(entry, sizeof(entry), app_names[a]);
             strcat_s(entry, sizeof(entry), apps[a].open ?
-                (apps[a].minimized ? " [bg]  Quit" : " [run] Quit") : " [off] Open");
+                (apps[a].minimized ? " [bg] " : " [run]") : " [off]");
             text_into(menubuf, MENU_W, sizeof(menubuf), 12u, entry, TEXT_CYAN);
             blit(mx, y, MENU_W, 16, menubuf);
             fill_rect(mx + MENU_W - 60, y - 2, 52, 20, CLOSE_BG);
-            for (unsigned int i = 0; i < MENU_W * 16 * 4; i += 4) {
-                menubuf[i] = 0x7F; menubuf[i + 1] = 0x1D; menubuf[i + 2] = 0x1D; menubuf[i + 3] = 0xFF;
+            for (unsigned int j = 0; j < 52 * 16 * 4; j += 4) {
+                btnbuf[j] = 0x7F; btnbuf[j + 1] = 0x1D; btnbuf[j + 2] = 0x1D; btnbuf[j + 3] = 0xFF;
             }
-            text_into(menubuf, MENU_W, sizeof(menubuf), MENU_W - 52u,
+            text_into(btnbuf, 52, sizeof(btnbuf), 2u,
                       apps[a].open ? "Quit" : "Open", TEXT_WHITE);
-            blit(mx, y, MENU_W, 16, menubuf);
+            blit(mx + MENU_W - 58, y, 52, 16, btnbuf);
         }
     }
 }
@@ -357,10 +440,10 @@ static void draw_acc_contents(void) {
 static void simple_row(const char *text, unsigned int x, unsigned int y,
                        unsigned int w, uint32_t color) {
     if (w > ROW_W) w = ROW_W;
-    for (unsigned int i = 0; i < ROW_W * LINE_H * 4; i += 4) {
+    for (unsigned int i = 0; i < w * LINE_H * 4; i += 4) {
         rowbuf[i] = 0x0F; rowbuf[i + 1] = 0x17; rowbuf[i + 2] = 0x2A; rowbuf[i + 3] = 0xFF;
     }
-    text_into(rowbuf, ROW_W, sizeof(rowbuf), 8u, text, color);
+    text_into(rowbuf, w, w * LINE_H * 4, 8u, text, color);
     blit(x, y, w, LINE_H, rowbuf);
 }
 
@@ -393,6 +476,10 @@ static void draw_files_contents(void) {
     simple_row(fm_prompt, bx, by + 15 * LINE_H, bw, YELLOW);
     simple_row("write <path> <text> | mkdir <path> | rm <path> | cd <path>",
                bx, by + 17 * LINE_H, bw, GREEN);
+    simple_row("sys=System32  win=/Windows/System32  lnx=/linux",
+               bx, by + 19 * LINE_H, bw, TEXT_CYAN);
+    simple_row("browse only: Windows/Linux apps need their own OS/ABI",
+               bx, by + 20 * LINE_H, bw, TEXT_CYAN);
 }
 
 static void draw_tasks_contents(void) {
@@ -419,12 +506,7 @@ static void draw_tasks_contents(void) {
 }
 
 static void draw_cursor(void) {
-    long x = mouse_x, y = mouse_y;
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
-    if (x + 12 > (long)fb.width) x = (long)fb.width - 12;
-    if (y + 14 > (long)fb.height) y = (long)fb.height - 14;
-    sys6(SYS_GFX_SET_CURSOR, x, y, 1, 0, 0, 0);
+    /* Cursor overlay is rendered in present_changes() from cursor_buf. */
     for (unsigned int i = 0; i < sizeof(cursor_buf); i += 4) {
         cursor_buf[i] = 0; cursor_buf[i + 1] = 0; cursor_buf[i + 2] = 0; cursor_buf[i + 3] = 0;
     }
@@ -434,7 +516,6 @@ static void draw_cursor(void) {
             unsigned int i = (r * 12 + c) * 4;
             cursor_buf[i] = 0xF8; cursor_buf[i + 1] = 0xFA; cursor_buf[i + 2] = 0xFC; cursor_buf[i + 3] = 0xFF;
         }
-    blit((unsigned int)x, (unsigned int)y, 12, 14, cursor_buf);
 }
 
 static void redraw_screen(void) {
@@ -658,6 +739,15 @@ static void handle_key(const struct InputEvent *ev) {
                 if (fm_line[0] == 'c' && fm_line[1] == 'd' && fm_line[2] == ' ') {
                     unsigned int l = strlen(fm_line + 3);
                     if (l < 60) { fm_path[0] = 0; strcat_s(fm_path, sizeof(fm_path), fm_line + 3); }
+                } else if (fm_line[0] == 's' && fm_line[1] == 'y' && fm_line[2] == 's') {
+                    fm_path[0] = 0;
+                    strcat_s(fm_path, sizeof(fm_path), "/msd/alphaOS/Root/System32");
+                } else if (fm_line[0] == 'w' && fm_line[1] == 'i' && fm_line[2] == 'n') {
+                    fm_path[0] = 0;
+                    strcat_s(fm_path, sizeof(fm_path), "/Windows/System32");
+                } else if (fm_line[0] == 'l' && fm_line[1] == 'n' && fm_line[2] == 'x') {
+                    fm_path[0] = 0;
+                    strcat_s(fm_path, sizeof(fm_path), "/linux");
                 } else {
                     long r = exec_command(fm_line, out_buf);
                     if (r == -1) {
@@ -691,11 +781,11 @@ static int in_rect(long x, long y, unsigned int rx, unsigned int ry,
 static void handle_mouse(const struct InputEvent *ev) {
     if (ev->code == MOUSE_MOTION_X || ev->code == MOUSE_MOTION_Y) {
         if (ev->code == MOUSE_MOTION_X) {
-            mouse_x += ev->value;
+            mouse_x += ev->value * MOUSE_SCALE;
             if (mouse_x < 0) mouse_x = 0;
             if (mouse_x >= (long)fb.width) mouse_x = (long)fb.width - 1;
         } else {
-            mouse_y += ev->value;
+            mouse_y += ev->value * MOUSE_SCALE;
             if (mouse_y < 0) mouse_y = 0;
             if (mouse_y >= (long)fb.height) mouse_y = (long)fb.height - 1;
         }
@@ -838,6 +928,7 @@ void gui1_main(void) {
     acc_draw_text("Loading ACC - starting services...\n");
     acc_draw_text("ACC locked: send 'auth <token>' to unlock.\n");
     draw_prompt_row();
+    present_changes();
 
     for (;;) {
         struct InputEvent ev;
@@ -848,6 +939,7 @@ void gui1_main(void) {
         if (ev.event_type == INPUT_EVENT_KEY &&
             (ev.value == KEY_EVENT_PRESS || ev.value == KEY_EVENT_REPEAT)) handle_key(&ev);
         else if (ev.event_type == INPUT_EVENT_MOUSE) handle_mouse(&ev);
+        present_changes();
     }
 }
 
