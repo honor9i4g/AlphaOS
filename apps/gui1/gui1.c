@@ -195,9 +195,10 @@ static void present_changes(void) {
         present_rect(cx, cy, 12, 14, cursor_buf);
     }
     if (dirty_x1 > dirty_x0 && dirty_y1 > dirty_y0) {
-        unsigned int x = dirty_x0, y = dirty_y0;
-        unsigned int w = dirty_x1 - x, h = dirty_y1 - y;
-        present_rect(x, y, w, h, &screen[(y * SW + x) * 4]);
+        /* Present full-width dirty row bands: source stride == blit width (SW),
+         * so the kernel's row stride always matches the software buffer. */
+        unsigned int y = dirty_y0, h = dirty_y1 - y;
+        present_rect(0, y, SW, h, &screen[y * SW * 4]);
         dirty_x0 = SW; dirty_y0 = SH; dirty_x1 = 0; dirty_y1 = 0;
     }
     long x = mouse_x, y = mouse_y;
@@ -796,14 +797,17 @@ static void handle_mouse(const struct InputEvent *ev) {
             if (nx + w->w > fb.width) nx = fb.width - w->w;
             if (ny + w->h > fb.height) ny = fb.height - w->h;
             w->x = nx; w->y = ny;
+            redraw_screen();
         } else if (drag_target == 10) {
             unsigned int nx = (unsigned int)(mouse_x - drag_off_x);
             unsigned int ny = (unsigned int)(mouse_y - drag_off_y);
             if (nx + panel_w > fb.width) nx = fb.width - panel_w;
             if (ny + panel_h > fb.height) ny = fb.height - panel_h;
             panel_x = nx; panel_y = ny;
+            redraw_screen();
         }
-        redraw_screen();
+        /* Plain cursor movement: only the 12x14 overlay changes in
+         * present_changes() — no desktop redraw, no tearing. */
     } else if (ev->code == MOUSE_BUTTON_LEFT) {
         if (ev->value) {
             /* Start / Apps menu items first. */

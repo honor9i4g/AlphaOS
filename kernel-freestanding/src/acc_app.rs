@@ -64,6 +64,19 @@ pub fn sc_acc_fb_info(arg0: u64) -> syscall::SyscallResult {
             core::mem::size_of::<AccFbInfo>(),
         )
     };
+    static mut FB_LOG: bool = false;
+    unsafe {
+        if !FB_LOG {
+            FB_LOG = true;
+            crate::debug_write(&alloc::format!(
+                "M14 fb {}x{} pitch={} r={}/{} g={}/{} b={}/{}\n",
+                info.width, info.height, info.pitch,
+                info.red_size, info.red_shift,
+                info.green_size, info.green_shift,
+                info.blue_size, info.blue_shift
+            ));
+        }
+    }
     match crate::sc_copy_to_user(arg0, core::mem::size_of::<AccFbInfo>() as u64, bytes) {
         Ok(_) => syscall::SyscallResult::success(0),
         Err(e) => crate::syscall_error(e),
@@ -82,9 +95,31 @@ pub fn sc_acc_fb_fill(x: u64, y: u64, w: u64, h: u64, rgb: u64) -> syscall::Sysc
     let red = ((rgb >> 16) & 0xFF) as u8;
     let green = ((rgb >> 8) & 0xFF) as u8;
     let blue = (rgb & 0xFF) as u8;
-    for py in y..y.saturating_add(h) {
-        for px in x..x.saturating_add(w) {
-            crate::write_pixel(address, width, height, pitch, format, px, py, red, green, blue);
+    let rgbx = format.red_size == 8 && format.green_size == 8 && format.blue_size == 8
+        && format.red_shift == 16 && format.green_shift == 8 && format.blue_shift == 0;
+    let bgrx = format.red_size == 8 && format.green_size == 8 && format.blue_size == 8
+        && format.red_shift == 0 && format.green_shift == 8 && format.blue_shift == 16;
+    if rgbx || bgrx {
+        let color = if rgbx {
+            u32::from(red) << 16 | u32::from(green) << 8 | u32::from(blue)
+        } else {
+            u32::from(blue) << 16 | u32::from(green) << 8 | u32::from(red)
+        };
+        for py in y..y.saturating_add(h) {
+            for px in x..x.saturating_add(w) {
+                unsafe {
+                    address
+                        .add(py * pitch + px * 4)
+                        .cast::<u32>()
+                        .write_volatile(color);
+                }
+            }
+        }
+    } else {
+        for py in y..y.saturating_add(h) {
+            for px in x..x.saturating_add(w) {
+                crate::write_pixel(address, width, height, pitch, format, px, py, red, green, blue);
+            }
         }
     }
     GFX_FILLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -110,28 +145,59 @@ pub fn sc_acc_fb_blit(
     let Some(byte_len) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
         return crate::syscall_error(syscall::EINVAL);
     };
-    if byte_len > 2 * 1024 * 1024 {
+    if byte_len > 8 * 1024 * 1024 {
         return crate::syscall_error(syscall::EINVAL);
     }
     let pixels = match crate::sc_read_user(ptr, byte_len as u64) {
         Ok(p) => p,
         Err(e) => return crate::syscall_error(e),
     };
-    for row in 0..h {
-        for col in 0..w {
-            let i = (row * w + col) * 4;
-            crate::write_pixel(
-                address,
-                width,
-                height,
-                pitch,
-                format,
-                x + col,
-                y + row,
-                pixels[i],
-                pixels[i + 1],
-                pixels[i + 2],
-            );
+    // Fast path: 32bpp 8:8:8 RGBX or BGRX (QEMU GOP and VMware SVGA).
+    let rgbx = format.red_size == 8 && format.green_size == 8 && format.blue_size == 8
+        && format.red_shift == 16 && format.green_shift == 8 && format.blue_shift == 0;
+    let bgrx = format.red_size == 8 && format.green_size == 8 && format.blue_size == 8
+        && format.red_shift == 0 && format.green_shift == 8 && format.blue_shift == 16;
+    // User buffer is RGBA byte order. RGBX framebuffer needs R in the high
+    // byte (swap R/B); BGRX framebuffer accepts the bytes directly.
+    if bgrx {
+        let row_bytes = w * 4;
+        for row in 0..h {
+            let dst = unsafe { address.add((y + row) * pitch + x * 4) };
+            let src = &pixels[row * row_bytes..(row + 1) * row_bytes];
+            unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst, row_bytes); }
+        }
+    } else if rgbx {
+        for row in 0..h {
+            for col in 0..w {
+                let i = (row * w + col) * 4;
+                let pixel = u32::from(pixels[i]) << 16
+                    | u32::from(pixels[i + 1]) << 8
+                    | u32::from(pixels[i + 2]);
+                unsafe {
+                    address
+                        .add((y + row) * pitch + (x + col) * 4)
+                        .cast::<u32>()
+                        .write_volatile(pixel);
+                }
+            }
+        }
+    } else {
+        for row in 0..h {
+            for col in 0..w {
+                let i = (row * w + col) * 4;
+                crate::write_pixel(
+                    address,
+                    width,
+                    height,
+                    pitch,
+                    format,
+                    x + col,
+                    y + row,
+                    pixels[i],
+                    pixels[i + 1],
+                    pixels[i + 2],
+                );
+            }
         }
     }
     GFX_BLITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
