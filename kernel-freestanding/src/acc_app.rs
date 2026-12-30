@@ -145,7 +145,11 @@ pub fn sc_acc_fb_blit(
     let Some(byte_len) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
         return crate::syscall_error(syscall::EINVAL);
     };
-    if byte_len > 8 * 1024 * 1024 {
+    // Bound by the actual framebuffer size reported by firmware, not a fixed MiB cap.
+    let Some(fb_bytes) = height.checked_mul(pitch) else {
+        return crate::syscall_error(syscall::EINVAL);
+    };
+    if byte_len > fb_bytes {
         return crate::syscall_error(syscall::EINVAL);
     }
     let pixels = match crate::sc_read_user(ptr, byte_len as u64) {
