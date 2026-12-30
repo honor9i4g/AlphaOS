@@ -72,8 +72,8 @@
 #define APP_ACC 0
 #define APP_FILES 1
 #define APP_TASKS 2
-#define SW 1280u
-#define SH 800u
+#define MAX_W 1920u
+#define MAX_H 1080u
 #define MOUSE_SCALE 2
 #define MENU_NONE 0
 #define MENU_START 1
@@ -106,13 +106,14 @@ static long sys6(long id, long a0, long a1, long a2, long a3, long a4, long a5);
 static struct AccFbInfo fb;
 /* Software double buffer: all drawing happens here, dirty rect is presented
  * once per event — no flicker, no cursor trails. */
-static unsigned char screen[SW * SH * 4];
-static unsigned int dirty_x0 = SW, dirty_y0 = SH, dirty_x1 = 0, dirty_y1 = 0;
+static unsigned char screen[MAX_W * MAX_H * 4];
+static unsigned int sw = 1280, sh = 800;
+static unsigned int dirty_x0 = MAX_W, dirty_y0 = MAX_H, dirty_x1 = 0, dirty_y1 = 0;
 static int cursor_on = 0;
 static long cursor_px = -1, cursor_py = -1;
 static unsigned char rowbuf[ROW_W * LINE_H * 4];
-static unsigned char panelbuf[PANEL_W * 16 * 4];
-static unsigned char titlebuf[1280 * 16 * 4];
+static unsigned char panelbuf[MAX_W * 16 * 4];
+static unsigned char titlebuf[MAX_W * 16 * 4];
 static unsigned char menubuf[MENU_W * 16 * 4];
 static unsigned char btnbuf[64 * 16 * 4];
 static unsigned char cursor_buf[16 * 16 * 4];
@@ -167,8 +168,8 @@ static inline long sys6(long id, long a0, long a1, long a2,
 static void mark_dirty(unsigned int x, unsigned int y,
                        unsigned int w, unsigned int h) {
     unsigned int x1 = x + w, y1 = y + h;
-    if (x1 > SW) x1 = SW;
-    if (y1 > SH) y1 = SH;
+    if (x1 > sw) x1 = sw;
+    if (y1 > sh) y1 = sh;
     if (x < dirty_x0) dirty_x0 = x;
     if (y < dirty_y0) dirty_y0 = y;
     if (x1 > dirty_x1) dirty_x1 = x1;
@@ -187,7 +188,7 @@ static void present_changes(void) {
         unsigned int cx = (unsigned int)cursor_px, cy = (unsigned int)cursor_py;
         for (unsigned int r = 0; r < 14; r++)
             for (unsigned int c = 0; c < 12; c++) {
-                unsigned int si = ((cy + r) * SW + (cx + c)) * 4;
+                unsigned int si = ((cy + r) * sw + (cx + c)) * 4;
                 unsigned int ci = (r * 12 + c) * 4;
                 cursor_buf[ci] = screen[si]; cursor_buf[ci + 1] = screen[si + 1];
                 cursor_buf[ci + 2] = screen[si + 2]; cursor_buf[ci + 3] = 0xFF;
@@ -195,11 +196,9 @@ static void present_changes(void) {
         present_rect(cx, cy, 12, 14, cursor_buf);
     }
     if (dirty_x1 > dirty_x0 && dirty_y1 > dirty_y0) {
-        /* Present full-width dirty row bands: source stride == blit width (SW),
-         * so the kernel's row stride always matches the software buffer. */
         unsigned int y = dirty_y0, h = dirty_y1 - y;
-        present_rect(0, y, SW, h, &screen[y * SW * 4]);
-        dirty_x0 = SW; dirty_y0 = SH; dirty_x1 = 0; dirty_y1 = 0;
+        present_rect(0, y, sw, h, &screen[y * sw * 4]);
+        dirty_x0 = MAX_W; dirty_y0 = MAX_H; dirty_x1 = 0; dirty_y1 = 0;
     }
     long x = mouse_x, y = mouse_y;
     if (x < 0) x = 0;
@@ -213,12 +212,12 @@ static void present_changes(void) {
 
 static void fill_rect(unsigned int x, unsigned int y,
                       unsigned int w, unsigned int h, uint32_t rgb) {
-    if (x >= SW || y >= SH) return;
-    if (x + w > SW) w = SW - x;
-    if (y + h > SH) h = SH - y;
+    if (x >= sw || y >= sh) return;
+    if (x + w > sw) w = sw - x;
+    if (y + h > sh) h = sh - y;
     for (unsigned int py = y; py < y + h; py++)
         for (unsigned int px = x; px < x + w; px++) {
-            unsigned int i = (py * SW + px) * 4;
+            unsigned int i = (py * sw + px) * 4;
             screen[i] = (unsigned char)((rgb >> 16) & 0xFF);
             screen[i + 1] = (unsigned char)((rgb >> 8) & 0xFF);
             screen[i + 2] = (unsigned char)(rgb & 0xFF);
@@ -228,12 +227,12 @@ static void fill_rect(unsigned int x, unsigned int y,
 }
 static void blit(unsigned int x, unsigned int y,
                  unsigned int w, unsigned int h, const unsigned char *px) {
-    if (x >= SW || y >= SH) return;
-    if (x + w > SW) w = SW - x;
-    if (y + h > SH) h = SH - y;
+    if (x >= sw || y >= sh) return;
+    if (x + w > sw) w = sw - x;
+    if (y + h > sh) h = sh - y;
     for (unsigned int row = 0; row < h; row++)
         for (unsigned int col = 0; col < w; col++) {
-            unsigned int si = ((y + row) * SW + (x + col)) * 4;
+            unsigned int si = ((y + row) * sw + (x + col)) * 4;
             unsigned int pi = (row * w + col) * 4;
             screen[si] = px[pi]; screen[si + 1] = px[pi + 1];
             screen[si + 2] = px[pi + 2]; screen[si + 3] = 0xFF;
@@ -289,26 +288,26 @@ static unsigned int taskbar_button_x(unsigned int index) {
 static void draw_taskbar(void) {
     unsigned int pw = panel_w;
     if (panel_x + pw > fb.width) pw = fb.width - panel_x;
-    if (pw > PANEL_W) pw = PANEL_W;
+    if (pw > sw) pw = sw;
     fill_rect(panel_x - 1, panel_y - 1, pw + 2, panel_h + 2, BORDER);
     fill_rect(panel_x, panel_y, pw, panel_h, PANEL_BG);
     fill_rect(panel_x, panel_y, pw, 3, PANEL_ACCENT);
-    for (unsigned int i = 0; i < PANEL_W * 16 * 4; i += 4) {
+    for (unsigned int i = 0; i < sw * 16 * 4; i += 4) {
         panelbuf[i] = 0x16; panelbuf[i + 1] = 0x22; panelbuf[i + 2] = 0x38; panelbuf[i + 3] = 0xFF;
     }
     /* Start button + app buttons + running-apps menu button. */
     fill_rect(taskbar_button_x(0), panel_y + 4, 76, 20, PANEL_BTN_HI);
-    text_into(panelbuf, PANEL_W, sizeof(panelbuf), 12u, "Start", TEXT_WHITE);
+    text_into(panelbuf, sw, sizeof(panelbuf), 12u, "Start", TEXT_WHITE);
     for (unsigned int a = 0; a < APP_COUNT; a++) {
         unsigned int bx = taskbar_button_x(a + 1);
         fill_rect(bx, panel_y + 4, 76, 20,
                   (apps[a].open && !apps[a].minimized) ? PANEL_BTN_HI : PANEL_BTN);
-        text_into(panelbuf, PANEL_W, sizeof(panelbuf), bx - panel_x + 8u,
+        text_into(panelbuf, sw, sizeof(panelbuf), bx - panel_x + 8u,
                   app_names[a], TEXT_WHITE);
     }
     unsigned int menu_bx = taskbar_button_x(4);
     fill_rect(menu_bx, panel_y + 4, 76, 20, PANEL_BTN);
-    text_into(panelbuf, PANEL_W, sizeof(panelbuf), menu_bx - panel_x + 8u, "Apps", TEXT_WHITE);
+    text_into(panelbuf, sw, sizeof(panelbuf), menu_bx - panel_x + 8u, "Apps", TEXT_WHITE);
     /* Uptime clock on the right. */
     uint64_t up_ms = sys6(SYS_KGET_UPTIME, 0, 0, 0, 0, 0, 0);
     uint64_t mins = (up_ms / 60000u) % 60u;
@@ -321,8 +320,8 @@ static void draw_taskbar(void) {
     strcat_s(clock, sizeof(clock), ":");
     strcat_s(clock, sizeof(clock), m);
     unsigned int cx = panel_x + pw - (strlen(clock) * CHAR_W + 16u);
-    text_into(panelbuf, PANEL_W, sizeof(panelbuf), cx - panel_x, clock, TEXT_CYAN);
-    blit(panel_x, panel_y + 4, PANEL_W, 16, panelbuf);
+    text_into(panelbuf, sw, sizeof(panelbuf), cx - panel_x, clock, TEXT_CYAN);
+    blit(panel_x, panel_y + 4, sw, 16, panelbuf);
 }
 
 /* ---- Menus ----------------------------------------------------------- */
@@ -526,7 +525,7 @@ static void redraw_screen(void) {
     if (rows > MAX_ROWS - 1) rows = MAX_ROWS - 1;
     if (cols == 0) cols = 1;
     if (rows == 0) rows = 1;
-    unsigned int h = (unsigned int)fb.height, w = (unsigned int)fb.width;
+    unsigned int h = sh, w = sw;
     fill_rect(0, 0, w, h, WALL_TOP);
     fill_rect(0, h / 3, w, h / 3, WALL_MID);
     fill_rect(0, (h * 2) / 3, w, h - (h * 2) / 3, WALL_LOW);
@@ -910,10 +909,13 @@ void gui1_main(void) {
     if (sys6(SYS_ACC_FB_INFO, (long)&fb, 0, 0, 0, 0, 0) != 0) {
         for (;;) { __asm__ volatile("pause"); }
     }
-    panel_w = (unsigned int)fb.width;
-    if (panel_w > PANEL_W) panel_w = PANEL_W;
+    sw = (unsigned int)fb.width;
+    sh = (unsigned int)fb.height;
+    if (sw > MAX_W) sw = MAX_W;
+    if (sh > MAX_H) sh = MAX_H;
+    panel_w = sw;
     panel_x = 0;
-    panel_y = (unsigned int)fb.height - panel_h;
+    panel_y = sh - panel_h;
     cols = (apps[APP_ACC].w - 10 - 8) / CHAR_W;
     rows = (apps[APP_ACC].h - TITLE_H - 8 - 4) / LINE_H;
     if (cols > ROW_W / CHAR_W - 1) cols = ROW_W / CHAR_W - 1;
